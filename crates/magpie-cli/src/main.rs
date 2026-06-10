@@ -1,0 +1,442 @@
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use magpie_capture::GStreamerPipeWireConfig;
+use magpie_core::{
+    CaptureOptions, Config, EffectGraphSize, EffectLibrary, EffectOption, InputMode, ScalingMode,
+    ScalingType, default_scaling_modes,
+};
+use magpie_portal::{DisabledPortalClient, PortalClient};
+use magpie_render::{AppendBicubic, DxcCompiler, EffectGraph};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Parser)]
+#[command(name = "magpie")]
+#[command(about = "Wayland/portal-first Linux rewrite of Magpie")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Start a scaling session or print the session plan.
+    Scale(ScaleArgs),
+    /// Inspect MagpieFX effects from the configured effects directory.
+    Effects(EffectsArgs),
+    /// Parse or compile effects and write a compatibility report.
+    ShaderCheck(ShaderCheckArgs),
+    /// Create the default config file.
+    InitConfig(InitConfigArgs),
+}
+
+#[derive(Debug, Args)]
+struct ScaleArgs {
+    /// Use a built-in preset. Defaults to the configured default preset.
+    #[arg(long)]
+    preset: Option<String>,
+    /// Add an effect by MagpieFX name. Can be passed multiple times.
+    #[arg(long = "effect")]
+    effects: Vec<String>,
+    /// Parameter override in effect:param=value or param=value form.
+    #[arg(long = "param")]
+    params: Vec<String>,
+    /// Scaling mode for the last explicitly provided effect.
+    #[arg(long, value_parser = parse_scaling_type)]
+    scaling_type: Option<ScalingType>,
+    /// Scale pair for the last explicitly provided effect, e.g. 2x2 or 1920x1080.
+    #[arg(long, value_parser = parse_pair)]
+    scale: Option<(f32, f32)>,
+    /// Input size used for planning before real capture starts.
+    #[arg(long, default_value = "1280x720", value_parser = parse_size)]
+    input_size: EffectGraphSize,
+    /// Target scaled window size used for planning before real capture starts.
+    #[arg(long, default_value = "1920x1080", value_parser = parse_size)]
+    target_size: EffectGraphSize,
+    /// Override the effects directory.
+    #[arg(long)]
+    effects_dir: Option<PathBuf>,
+    /// Do not attempt portal/GStreamer startup.
+    #[arg(long)]
+    dry_run: bool,
+    /// Disable input forwarding.
+    #[arg(long)]
+    no_input: bool,
+}
+
+#[derive(Debug, Args)]
+struct EffectsArgs {
+    #[command(subcommand)]
+    command: EffectsCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum EffectsCommand {
+    /// List available .hlsl effects.
+    List {
+        #[arg(long)]
+        effects_dir: Option<PathBuf>,
+    },
+    /// Parse and print one effect.
+    Inspect {
+        name: String,
+        #[arg(long)]
+        effects_dir: Option<PathBuf>,
+    },
+    /// List built-in scaling presets.
+    Presets,
+}
+
+#[derive(Debug, Args)]
+struct ShaderCheckArgs {
+    /// Override the effects directory.
+    #[arg(long)]
+    effects_dir: Option<PathBuf>,
+    /// Invoke dxc and compile every parsed pass to SPIR-V.
+    #[arg(long)]
+    compile: bool,
+    /// Path to the dxc executable.
+    #[arg(long, default_value = "dxc")]
+    dxc: PathBuf,
+    /// Optional markdown report path.
+    #[arg(long)]
+    report: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct InitConfigArgs {
+    /// Overwrite an existing config file.
+    #[arg(long)]
+    force: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Scale(args) => scale(args).await,
+        Command::Effects(args) => effects(args),
+        Command::ShaderCheck(args) => shader_check(args),
+        Command::InitConfig(args) => init_config(args),
+    }
+}
+
+async fn scale(args: ScaleArgs) -> Result<()> {
+    let config_path = Config::path();
+    let config = Config::load_or_default(&config_path)
+        .with_context(|| format!("loading config {}", config_path.display()))?;
+    let effects_dir = args
+        .effects_dir
+        .clone()
+        .unwrap_or(config.effects_dir.clone());
+    let library = EffectLibrary::new(effects_dir);
+    let mut effects = resolve_effects(&args, &config)?;
+    apply_params(&mut effects, &args.params)?;
+
+    let graph = EffectGraph::build(
+        &library,
+        &effects,
+        args.input_size,
+        args.target_size,
+        AppendBicubic::WindowedFill,
+    )?;
+
+    println!("Scaling plan");
+    println!("  config: {}", config_path.display());
+    println!("  effects: {}", library.effects_dir().display());
+    println!(
+        "  input: {}x{}",
+        args.input_size.width, args.input_size.height
+    );
+    println!(
+        "  target: {}x{}",
+        args.target_size.width, args.target_size.height
+    );
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        let suffix = if node.appended { " (auto Bicubic)" } else { "" };
+        println!(
+            "  {}. {}{}: {}x{} -> {}x{}",
+            idx + 1,
+            node.option.name,
+            suffix,
+            node.input_size.width,
+            node.input_size.height,
+            node.output_size.width,
+            node.output_size.height
+        );
+    }
+
+    if args.dry_run {
+        return Ok(());
+    }
+
+    let input_mode = if args.no_input {
+        InputMode::Disabled
+    } else {
+        config.input.clone()
+    };
+    let capture = CaptureOptions {
+        fps_limit: config.capture.fps_limit,
+        ..config.capture.clone()
+    };
+
+    let portal = DisabledPortalClient;
+    let session = portal
+        .start_window_session(&capture, input_mode)
+        .await
+        .context("starting portal RemoteDesktop/ScreenCast session")?;
+    let gst = GStreamerPipeWireConfig {
+        pipewire_fd: session.pipewire_fd,
+        stream: session.stream,
+        prefer_dmabuf: true,
+    };
+    println!(
+        "GStreamer pipeline: {}",
+        gst.appsink_pipeline_description()?
+    );
+    Ok(())
+}
+
+fn effects(args: EffectsArgs) -> Result<()> {
+    match args.command {
+        EffectsCommand::List { effects_dir } => {
+            let library = EffectLibrary::new(resolve_effects_dir(effects_dir)?);
+            for name in library.list_effect_names()? {
+                println!("{name}");
+            }
+        }
+        EffectsCommand::Inspect { name, effects_dir } => {
+            let library = EffectLibrary::new(resolve_effects_dir(effects_dir)?);
+            let desc = library.load(&name)?;
+            println!("Effect: {}", desc.name);
+            if let Some(sort_name) = &desc.sort_name {
+                println!("Sort name: {sort_name}");
+            }
+            println!(
+                "Flags: muladd={} dynamic={} fp16={}",
+                desc.flags.use_mul_add, desc.flags.use_dynamic, desc.flags.support_fp16
+            );
+            println!("Parameters: {}", desc.params.len());
+            for param in &desc.params {
+                println!("  {}", param.name);
+            }
+            println!("Textures: {}", desc.textures.len());
+            for texture in &desc.textures {
+                println!(
+                    "  {} {:?} size={:?} source={:?}",
+                    texture.name, texture.format, texture.size_expr, texture.source
+                );
+            }
+            println!("Samplers: {}", desc.samplers.len());
+            println!("Passes: {}", desc.passes.len());
+            for pass in &desc.passes {
+                println!(
+                    "  pass {} {:?}: in={:?} out={:?} block={:?} threads={:?}",
+                    pass.index,
+                    pass.style,
+                    pass.inputs,
+                    pass.outputs,
+                    pass.block_size,
+                    pass.num_threads
+                );
+            }
+        }
+        EffectsCommand::Presets => {
+            for mode in default_scaling_modes() {
+                println!("{}", format_mode(&mode));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn shader_check(args: ShaderCheckArgs) -> Result<()> {
+    let library = EffectLibrary::new(resolve_effects_dir(args.effects_dir)?);
+    let names = library.list_effect_names()?;
+    let compiler = DxcCompiler::new(args.dxc);
+    let mut rows = Vec::new();
+    let mut parse_ok = 0usize;
+    let mut compile_ok = 0usize;
+
+    for name in names {
+        match library.load(&name) {
+            Ok(desc) => {
+                parse_ok += 1;
+                if args.compile {
+                    match compiler.compile_effect(&desc) {
+                        Ok(_) => {
+                            compile_ok += 1;
+                            rows.push((name, "ok".to_string(), "compiled".to_string()));
+                        }
+                        Err(err) => rows.push((name, "ok".to_string(), err.to_string())),
+                    }
+                } else {
+                    rows.push((name, "ok".to_string(), "parse only".to_string()));
+                }
+            }
+            Err(err) => rows.push((name, "parse failed".to_string(), err.to_string())),
+        }
+    }
+
+    println!("Parsed {parse_ok}/{} effects", rows.len());
+    if args.compile {
+        println!("Compiled {compile_ok}/{parse_ok} parsed effects");
+    }
+
+    if let Some(report) = args.report {
+        write_report(&report, args.compile, &rows)?;
+        println!("Report written to {}", report.display());
+    }
+    Ok(())
+}
+
+fn init_config(args: InitConfigArgs) -> Result<()> {
+    let path = Config::path();
+    if path.exists() && !args.force {
+        bail!(
+            "config already exists at {}; pass --force to overwrite",
+            path.display()
+        );
+    }
+    Config::default().save(&path)?;
+    println!("Wrote {}", path.display());
+    Ok(())
+}
+
+fn resolve_effects(args: &ScaleArgs, config: &Config) -> Result<Vec<EffectOption>> {
+    if !args.effects.is_empty() {
+        let mut effects = args
+            .effects
+            .iter()
+            .map(EffectOption::new)
+            .collect::<Vec<_>>();
+        if let Some(last) = effects.last_mut() {
+            if let Some(scaling_type) = args.scaling_type {
+                last.scaling_type = scaling_type;
+            }
+            if let Some(scale) = args.scale {
+                last.scale = scale;
+            }
+        }
+        return Ok(effects);
+    }
+
+    let preset = args.preset.as_ref().unwrap_or(&config.default_preset);
+    default_scaling_modes()
+        .into_iter()
+        .find(|mode| mode.name.eq_ignore_ascii_case(preset))
+        .map(|mode| mode.effects)
+        .ok_or_else(|| anyhow::anyhow!("unknown preset `{preset}`"))
+}
+
+fn apply_params(effects: &mut [EffectOption], params: &[String]) -> Result<()> {
+    let mut by_name = effects
+        .iter()
+        .enumerate()
+        .map(|(idx, effect)| (effect.name.clone(), idx))
+        .collect::<HashMap<_, _>>();
+
+    for param in params {
+        let (lhs, value) = param
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("parameter override `{param}` must be name=value"))?;
+        let value = value
+            .parse::<f32>()
+            .with_context(|| format!("parsing parameter value `{value}`"))?;
+
+        if let Some((effect_name, param_name)) = lhs.split_once(':') {
+            let Some(idx) = by_name.remove(effect_name).or_else(|| {
+                effects
+                    .iter()
+                    .position(|effect| effect.name.ends_with(effect_name))
+            }) else {
+                bail!("parameter override references unknown effect `{effect_name}`");
+            };
+            effects[idx]
+                .parameters
+                .insert(param_name.to_string(), value);
+        } else if let Some(effect) = effects.last_mut() {
+            effect.parameters.insert(lhs.to_string(), value);
+        }
+    }
+    Ok(())
+}
+
+fn resolve_effects_dir(value: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(value) = value {
+        return Ok(value);
+    }
+    let config = Config::load_or_default(Config::path())?;
+    Ok(config.effects_dir)
+}
+
+fn parse_scaling_type(value: &str) -> Result<ScalingType, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "normal" => Ok(ScalingType::Normal),
+        "fit" => Ok(ScalingType::Fit),
+        "absolute" => Ok(ScalingType::Absolute),
+        "fill" => Ok(ScalingType::Fill),
+        _ => Err("expected normal, fit, absolute, or fill".to_string()),
+    }
+}
+
+fn parse_pair(value: &str) -> Result<(f32, f32), String> {
+    let (left, right) = value
+        .split_once(['x', 'X', ','])
+        .ok_or_else(|| "expected pair like 2x2".to_string())?;
+    Ok((
+        left.parse::<f32>().map_err(|err| err.to_string())?,
+        right.parse::<f32>().map_err(|err| err.to_string())?,
+    ))
+}
+
+fn parse_size(value: &str) -> Result<EffectGraphSize, String> {
+    let (width, height) = value
+        .split_once(['x', 'X', ','])
+        .ok_or_else(|| "expected size like 1920x1080".to_string())?;
+    Ok(EffectGraphSize::new(
+        width.parse::<u32>().map_err(|err| err.to_string())?,
+        height.parse::<u32>().map_err(|err| err.to_string())?,
+    ))
+}
+
+fn format_mode(mode: &ScalingMode) -> String {
+    let effects = mode
+        .effects
+        .iter()
+        .map(|effect| {
+            if effect.parameters.is_empty() {
+                effect.name.clone()
+            } else {
+                format!("{} {:?}", effect.name, effect.parameters)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" -> ");
+    format!("{}: {}", mode.name, effects)
+}
+
+fn write_report(path: &Path, compile: bool, rows: &[(String, String, String)]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut text = String::from("# MagpieFX Compatibility Report\n\n");
+    text.push_str(if compile {
+        "| Effect | Parse | Compile |\n| --- | --- | --- |\n"
+    } else {
+        "| Effect | Parse | Notes |\n| --- | --- | --- |\n"
+    });
+    for (effect, parse, detail) in rows {
+        text.push_str(&format!(
+            "| `{}` | {} | {} |\n",
+            effect,
+            parse,
+            detail.replace('|', "\\|")
+        ));
+    }
+    fs::write(path, text)?;
+    Ok(())
+}

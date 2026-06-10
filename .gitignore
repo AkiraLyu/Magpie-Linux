@@ -1,0 +1,5 @@
+/target/
+/Magpie/
+/.idea/
+/.vscode/
+*.log
