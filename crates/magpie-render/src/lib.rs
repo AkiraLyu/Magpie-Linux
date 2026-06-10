@@ -35,6 +35,8 @@ pub enum RenderError {
     Device(String),
     #[error("presenter frame source failed: {0}")]
     FrameSource(String),
+    #[error("presenter input sink failed: {0}")]
+    InputSink(String),
     #[error("invalid CPU frame: {0}")]
     InvalidFrame(String),
 }
@@ -194,6 +196,43 @@ impl PresenterOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresenterButtonState {
+    Pressed,
+    Released,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresenterMouseButton {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+    Other(u16),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PresenterInputEvent {
+    PointerMoved {
+        x: f64,
+        y: f64,
+    },
+    PointerButton {
+        button: PresenterMouseButton,
+        state: PresenterButtonState,
+    },
+    MouseWheel {
+        dx: f64,
+        dy: f64,
+    },
+    Keyboard {
+        physical_key: String,
+        native_keycode: Option<u32>,
+        state: PresenterButtonState,
+    },
+}
+
 pub fn run_cpu_frame_presenter<F>(
     options: PresenterOptions,
     frame_source: F,
@@ -201,11 +240,24 @@ pub fn run_cpu_frame_presenter<F>(
 where
     F: FnMut() -> Result<Option<CpuFrame>, String> + 'static,
 {
+    run_cpu_frame_presenter_with_input(options, frame_source, |_| Ok(()))
+}
+
+pub fn run_cpu_frame_presenter_with_input<F, I>(
+    options: PresenterOptions,
+    frame_source: F,
+    input_sink: I,
+) -> Result<(), RenderError>
+where
+    F: FnMut() -> Result<Option<CpuFrame>, String> + 'static,
+    I: FnMut(PresenterInputEvent) -> Result<(), String> + 'static,
+{
     let event_loop =
         winit::event_loop::EventLoop::new().map_err(|err| RenderError::Window(err.to_string()))?;
     let mut app = CpuPresenterApp {
         options,
         frame_source,
+        input_sink,
         presenter: None,
         last_frame: None,
         fatal_error: None,
@@ -488,20 +540,23 @@ fn sanitize_file_name(name: &str) -> String {
         .collect()
 }
 
-struct CpuPresenterApp<F>
+struct CpuPresenterApp<F, I>
 where
     F: FnMut() -> Result<Option<CpuFrame>, String> + 'static,
+    I: FnMut(PresenterInputEvent) -> Result<(), String> + 'static,
 {
     options: PresenterOptions,
     frame_source: F,
+    input_sink: I,
     presenter: Option<WgpuCpuPresenter>,
     last_frame: Option<CpuFrame>,
     fatal_error: Option<RenderError>,
 }
 
-impl<F> winit::application::ApplicationHandler for CpuPresenterApp<F>
+impl<F, I> winit::application::ApplicationHandler for CpuPresenterApp<F, I>
 where
     F: FnMut() -> Result<Option<CpuFrame>, String> + 'static,
+    I: FnMut(PresenterInputEvent) -> Result<(), String> + 'static,
 {
     fn resumed(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
         if self.presenter.is_some() {
@@ -533,6 +588,40 @@ where
         match event {
             winit::event::WindowEvent::CloseRequested => event_loop.exit(),
             winit::event::WindowEvent::Resized(size) => presenter.resize(size),
+            winit::event::WindowEvent::CursorMoved { position, .. } => {
+                self.emit_input(
+                    event_loop,
+                    PresenterInputEvent::PointerMoved {
+                        x: position.x,
+                        y: position.y,
+                    },
+                );
+            }
+            winit::event::WindowEvent::MouseInput { state, button, .. } => {
+                self.emit_input(
+                    event_loop,
+                    PresenterInputEvent::PointerButton {
+                        button: convert_mouse_button(button),
+                        state: convert_button_state(state),
+                    },
+                );
+            }
+            winit::event::WindowEvent::MouseWheel { delta, .. } => {
+                let (dx, dy) = convert_mouse_wheel(delta);
+                self.emit_input(event_loop, PresenterInputEvent::MouseWheel { dx, dy });
+            }
+            winit::event::WindowEvent::KeyboardInput { event, .. } => {
+                if !event.repeat {
+                    self.emit_input(
+                        event_loop,
+                        PresenterInputEvent::Keyboard {
+                            physical_key: format!("{:?}", event.physical_key),
+                            native_keycode: native_keycode(&event.physical_key),
+                            state: convert_button_state(event.state),
+                        },
+                    );
+                }
+            }
             winit::event::WindowEvent::RedrawRequested => {
                 match (self.frame_source)() {
                     Ok(Some(frame)) => self.last_frame = Some(frame),
@@ -557,6 +646,57 @@ where
         if let Some(presenter) = &self.presenter {
             presenter.window.request_redraw();
         }
+    }
+}
+
+impl<F, I> CpuPresenterApp<F, I>
+where
+    F: FnMut() -> Result<Option<CpuFrame>, String> + 'static,
+    I: FnMut(PresenterInputEvent) -> Result<(), String> + 'static,
+{
+    fn emit_input(
+        &mut self,
+        event_loop: &winit::event_loop::ActiveEventLoop,
+        event: PresenterInputEvent,
+    ) {
+        if let Err(err) = (self.input_sink)(event) {
+            self.fatal_error = Some(RenderError::InputSink(err));
+            event_loop.exit();
+        }
+    }
+}
+
+fn convert_button_state(state: winit::event::ElementState) -> PresenterButtonState {
+    match state {
+        winit::event::ElementState::Pressed => PresenterButtonState::Pressed,
+        winit::event::ElementState::Released => PresenterButtonState::Released,
+    }
+}
+
+fn convert_mouse_button(button: winit::event::MouseButton) -> PresenterMouseButton {
+    match button {
+        winit::event::MouseButton::Left => PresenterMouseButton::Left,
+        winit::event::MouseButton::Right => PresenterMouseButton::Right,
+        winit::event::MouseButton::Middle => PresenterMouseButton::Middle,
+        winit::event::MouseButton::Back => PresenterMouseButton::Back,
+        winit::event::MouseButton::Forward => PresenterMouseButton::Forward,
+        winit::event::MouseButton::Other(code) => PresenterMouseButton::Other(code),
+    }
+}
+
+fn convert_mouse_wheel(delta: winit::event::MouseScrollDelta) -> (f64, f64) {
+    match delta {
+        winit::event::MouseScrollDelta::LineDelta(dx, dy) => (dx as f64, dy as f64),
+        winit::event::MouseScrollDelta::PixelDelta(position) => (position.x, position.y),
+    }
+}
+
+fn native_keycode(physical_key: &winit::keyboard::PhysicalKey) -> Option<u32> {
+    match physical_key {
+        winit::keyboard::PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Xkb(code)) => {
+            Some(*code)
+        }
+        _ => None,
     }
 }
 
