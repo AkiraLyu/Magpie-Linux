@@ -349,9 +349,11 @@ fn effects(args: EffectsArgs) -> Result<()> {
 }
 
 fn shader_check(args: ShaderCheckArgs) -> Result<()> {
-    let library = EffectLibrary::new(resolve_effects_dir(args.effects_dir)?);
+    let effects_dir = resolve_effects_dir(args.effects_dir)?;
+    let library = EffectLibrary::new(&effects_dir);
     let names = library.list_effect_names()?;
-    let compiler = DxcCompiler::new(args.dxc);
+    let compiler =
+        DxcCompiler::new(args.dxc).with_include_dirs(collect_include_dirs(&effects_dir)?);
     let mut rows = Vec::new();
     let mut parse_ok = 0usize;
     let mut compile_ok = 0usize;
@@ -386,6 +388,24 @@ fn shader_check(args: ShaderCheckArgs) -> Result<()> {
         println!("Report written to {}", report.display());
     }
     Ok(())
+}
+
+fn collect_include_dirs(root: &Path) -> Result<Vec<PathBuf>> {
+    fn visit(path: &Path, dirs: &mut Vec<PathBuf>) -> Result<()> {
+        dirs.push(path.to_path_buf());
+        for entry in fs::read_dir(path).with_context(|| format!("reading {}", path.display()))? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                visit(&entry.path(), dirs)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut dirs = Vec::new();
+    visit(root, &mut dirs)?;
+    Ok(dirs)
 }
 
 fn init_config(args: InitConfigArgs) -> Result<()> {

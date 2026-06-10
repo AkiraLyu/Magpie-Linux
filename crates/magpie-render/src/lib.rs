@@ -298,12 +298,14 @@ where
 #[derive(Debug, Clone)]
 pub struct DxcCompiler {
     executable: PathBuf,
+    include_dirs: Vec<PathBuf>,
 }
 
 impl Default for DxcCompiler {
     fn default() -> Self {
         Self {
             executable: PathBuf::from("dxc"),
+            include_dirs: Vec::new(),
         }
     }
 }
@@ -312,7 +314,13 @@ impl DxcCompiler {
     pub fn new(executable: impl Into<PathBuf>) -> Self {
         Self {
             executable: executable.into(),
+            include_dirs: Vec::new(),
         }
+    }
+
+    pub fn with_include_dirs(mut self, include_dirs: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.include_dirs.extend(include_dirs);
+        self
     }
 
     pub fn compile_effect(&self, desc: &EffectDesc) -> Result<Vec<Vec<u8>>, RenderError> {
@@ -339,7 +347,8 @@ impl DxcCompiler {
         let output_path = source_path.with_extension("spv");
         fs::write(&source_path, &source.source).map_err(RenderError::Dxc)?;
 
-        let output = Command::new(&self.executable)
+        let mut command = Command::new(&self.executable);
+        command
             .arg("-T")
             .arg("cs_6_0")
             .arg("-E")
@@ -347,7 +356,11 @@ impl DxcCompiler {
             .arg("-spirv")
             .arg("-fspv-target-env=vulkan1.1")
             .arg("-Fo")
-            .arg(&output_path)
+            .arg(&output_path);
+        for include_dir in &self.include_dirs {
+            command.arg("-I").arg(include_dir);
+        }
+        let output = command
             .arg(&source_path)
             .output()
             .map_err(RenderError::Dxc)?;
