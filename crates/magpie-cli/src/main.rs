@@ -1,16 +1,21 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use magpie_capture::GStreamerPipeWireConfig;
+use magpie_capture::{
+    CaptureSource, CapturedFrame, FrameData, GStreamerPipeWireCapture, GStreamerPipeWireConfig,
+    PixelFormat,
+};
 use magpie_core::{
     CaptureOptions, Config, EffectGraphSize, EffectLibrary, EffectOption, InputMode, ScalingMode,
     ScalingType, default_scaling_modes,
 };
-use magpie_portal::{DisabledPortalClient, PortalClient};
+use magpie_portal::{PortalClient, XdgDesktopPortalClient};
 use magpie_render::{AppendBicubic, DxcCompiler, EffectGraph};
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Parser)]
@@ -65,6 +70,12 @@ struct ScaleArgs {
     /// Disable input forwarding.
     #[arg(long)]
     no_input: bool,
+    /// Start GStreamer and capture this many frames before exiting.
+    #[arg(long, default_value_t = 0)]
+    capture_smoke_frames: u32,
+    /// Timeout for --capture-smoke-frames.
+    #[arg(long, default_value_t = 3000)]
+    capture_timeout_ms: u64,
 }
 
 #[derive(Debug, Args)]
@@ -126,7 +137,7 @@ async fn main() -> Result<()> {
 
 async fn scale(args: ScaleArgs) -> Result<()> {
     let config_path = Config::path();
-    let config = Config::load_or_default(&config_path)
+    let mut config = Config::load_or_default(&config_path)
         .with_context(|| format!("loading config {}", config_path.display()))?;
     let effects_dir = args
         .effects_dir
@@ -183,11 +194,34 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         ..config.capture.clone()
     };
 
-    let portal = DisabledPortalClient;
+    let portal = XdgDesktopPortalClient::new();
     let session = portal
         .start_window_session(&capture, input_mode)
         .await
         .context("starting portal RemoteDesktop/ScreenCast session")?;
+    println!("Portal session");
+    println!("  session: {}", session.session_handle);
+    println!(
+        "  stream: node={:?} serial={:?} size={:?} mapping={:?} source={:?}",
+        session.stream.node_id,
+        session.stream.pipewire_serial,
+        session.stream.size,
+        session.stream.mapping_id,
+        session.stream.source_type
+    );
+    if let Some(restore_token) = &session.restore_token
+        && config.capture.restore_token.as_deref() != Some(restore_token.as_str())
+    {
+        config.capture.restore_token = Some(restore_token.clone());
+        config.save(&config_path).with_context(|| {
+            format!(
+                "saving refreshed restore token to {}",
+                config_path.display()
+            )
+        })?;
+        println!("  restore token: refreshed in {}", config_path.display());
+    }
+
     let gst = GStreamerPipeWireConfig {
         pipewire_fd: session.pipewire_fd,
         stream: session.stream,
@@ -197,6 +231,18 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         "GStreamer pipeline: {}",
         gst.appsink_pipeline_description()?
     );
+
+    if args.capture_smoke_frames > 0 {
+        run_capture_smoke(
+            GStreamerPipeWireCapture::new(gst),
+            args.capture_smoke_frames,
+            Duration::from_millis(args.capture_timeout_ms),
+        )?;
+    } else {
+        println!(
+            "Capture session is ready. Presenter/window loop is the next implementation step."
+        );
+    }
     Ok(())
 }
 
@@ -439,4 +485,58 @@ fn write_report(path: &Path, compile: bool, rows: &[(String, String, String)]) -
     }
     fs::write(path, text)?;
     Ok(())
+}
+
+fn run_capture_smoke(
+    mut capture: GStreamerPipeWireCapture,
+    frame_count: u32,
+    timeout: Duration,
+) -> Result<()> {
+    capture.start().context("starting GStreamer capture")?;
+    let deadline = Instant::now() + timeout;
+    let mut received = 0u32;
+
+    while received < frame_count && Instant::now() < deadline {
+        if let Some(frame) = capture.next_frame().context("pulling captured frame")? {
+            received += 1;
+            println!("  frame {received}: {}", format_frame(&frame));
+        } else {
+            thread::sleep(Duration::from_millis(8));
+        }
+    }
+
+    if received < frame_count {
+        bail!("captured {received}/{frame_count} frames before timeout");
+    }
+    Ok(())
+}
+
+fn format_frame(frame: &CapturedFrame) -> String {
+    let bytes = match &frame.data {
+        FrameData::Cpu(data) => format!("cpu={} bytes", data.len()),
+        FrameData::DmaBuf {
+            fd,
+            offset,
+            stride,
+            modifier,
+        } => format!("dmabuf fd={fd} offset={offset} stride={stride} modifier={modifier:?}"),
+    };
+    let pts = frame
+        .pts
+        .map(|pts| format!(" pts={}ms", pts.as_millis()))
+        .unwrap_or_default();
+    format!(
+        "{}x{} {} stride={} {bytes}{pts}",
+        frame.width,
+        frame.height,
+        display_format(frame.format),
+        frame.stride
+    )
+}
+
+fn display_format(format: PixelFormat) -> &'static str {
+    match format {
+        PixelFormat::Rgba8 => "RGBA8",
+        PixelFormat::Bgra8 => "BGRA8",
+    }
 }
