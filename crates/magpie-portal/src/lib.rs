@@ -124,6 +124,8 @@ pub trait PortalInput: Send + Sync {
         state: PointerButtonState,
     ) -> Result<(), PortalError>;
 
+    async fn pointer_axis(&self, dx: f64, dy: f64) -> Result<(), PortalError>;
+
     async fn keyboard_key(&self, keycode: u32, state: KeyState) -> Result<(), PortalError>;
 }
 
@@ -300,6 +302,17 @@ impl PortalInput for XdgRemoteDesktopInput {
                     button as i32,
                     state,
                 ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn pointer_axis(&self, dx: f64, dy: f64) -> Result<(), PortalError> {
+        let proxy = self.proxy().await?;
+        let _: () = proxy
+            .call(
+                "NotifyPointerAxis",
+                &(self.session_handle.clone(), empty_options(), dx, dy),
             )
             .await?;
         Ok(())
