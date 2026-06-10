@@ -470,10 +470,32 @@ fn generate_pass_source(
         result.push_str(common);
         result.push_str("\n\n");
     }
-    result.push_str(&pass.source);
+    result.push_str(&dxc_compat_source(&pass.source));
     result.push_str("\n\n");
     append_entrypoint(&mut result, desc, pass)?;
     Ok(result)
+}
+
+fn dxc_compat_source(source: &str) -> String {
+    source.replace(
+        "return (x == float4(0.0, 0.0, 0.0, 0.0))\n\t\t? float4(wa * wb, wa * wb, wa * wb, wa * wb)\n\t\t: sin(x * wa) * sin(x * wb) * rcp(x * x);",
+        "return select(x == float4(0.0, 0.0, 0.0, 0.0), float4(wa * wb, wa * wb, wa * wb, wa * wb), sin(x * wa) * sin(x * wb) * rcp(x * x));",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_jinc_vector_ternary_for_dxc() {
+        let source = "return (x == float4(0.0, 0.0, 0.0, 0.0))\n\t\t? float4(wa * wb, wa * wb, wa * wb, wa * wb)\n\t\t: sin(x * wa) * sin(x * wb) * rcp(x * x);";
+
+        let rewritten = dxc_compat_source(source);
+
+        assert!(rewritten.starts_with("return select("));
+        assert!(!rewritten.contains("\n\t\t?"));
+    }
 }
 
 fn append_float_macros(result: &mut String, fp16: bool) {
