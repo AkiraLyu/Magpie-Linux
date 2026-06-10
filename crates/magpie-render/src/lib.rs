@@ -477,10 +477,42 @@ fn generate_pass_source(
 }
 
 fn dxc_compat_source(source: &str) -> String {
-    source.replace(
+    let mut source = source.replace(
         "return (x == float4(0.0, 0.0, 0.0, 0.0))\n\t\t? float4(wa * wb, wa * wb, wa * wb, wa * wb)\n\t\t: sin(x * wa) * sin(x * wb) * rcp(x * x);",
         "return select(x == float4(0.0, 0.0, 0.0, 0.0), float4(wa * wb, wa * wb, wa * wb, wa * wb), sin(x * wa) * sin(x * wb) * rcp(x * x));",
-    )
+    );
+
+    if source.contains("ceil(SPATIAL_SIGMA * 2.0)") {
+        source = source
+            .replace(
+                "#define KERNELSIZE (max(uint(ceil(SPATIAL_SIGMA * 2.0)), 1) * 2 + 1)",
+                "#define KERNELSIZE 5",
+            )
+            .replace(
+                "#define KERNELHALFSIZE (uint(KERNELSIZE/2))",
+                "#define KERNELHALFSIZE 2",
+            )
+            .replace(
+                "#define KERNELLEN (KERNELSIZE * KERNELSIZE)",
+                "#define KERNELLEN 25",
+            );
+    } else if source.contains("uint(max(uint(SPATIAL_SIGMA), 1) * 2 + 1)") {
+        source = source
+            .replace(
+                "#define KERNELSIZE uint(max(uint(SPATIAL_SIGMA), 1) * 2 + 1)",
+                "#define KERNELSIZE 3",
+            )
+            .replace(
+                "#define KERNELHALFSIZE (int(KERNELSIZE/2))",
+                "#define KERNELHALFSIZE 1",
+            )
+            .replace(
+                "#define KERNELLEN (KERNELSIZE * KERNELSIZE)",
+                "#define KERNELLEN 9",
+            );
+    }
+
+    source
 }
 
 #[cfg(test)]
@@ -495,6 +527,17 @@ mod tests {
 
         assert!(rewritten.starts_with("return select("));
         assert!(!rewritten.contains("\n\t\t?"));
+    }
+
+    #[test]
+    fn folds_anime4k_bilateral_kernel_macros_for_dxc() {
+        let source = "#define KERNELSIZE uint(max(uint(SPATIAL_SIGMA), 1) * 2 + 1)\n#define KERNELHALFSIZE (int(KERNELSIZE/2))\n#define KERNELLEN (KERNELSIZE * KERNELSIZE)";
+
+        let rewritten = dxc_compat_source(source);
+
+        assert!(rewritten.contains("#define KERNELSIZE 3"));
+        assert!(rewritten.contains("#define KERNELHALFSIZE 1"));
+        assert!(rewritten.contains("#define KERNELLEN 9"));
     }
 }
 
