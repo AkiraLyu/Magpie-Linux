@@ -28,7 +28,7 @@ pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 toml = "0.8"
 tracing = "0.1"
 walkdir = "2"

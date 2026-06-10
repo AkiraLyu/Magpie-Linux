@@ -8,10 +8,14 @@ use magpie_core::{
     CaptureOptions, Config, EffectGraphSize, EffectLibrary, EffectOption, InputMode, ScalingMode,
     ScalingType, default_scaling_modes,
 };
-use magpie_portal::{PortalClient, XdgDesktopPortalClient};
+use magpie_portal::{
+    InputMapper, KeyState, PointerButtonState, PointerPosition, PortalClient, PortalInput,
+    PortalSession, XdgDesktopPortalClient, XdgRemoteDesktopInput,
+};
 use magpie_render::{
-    AppendBicubic, CpuFrame, CpuFrameFormat, DxcCompiler, EffectGraph, PresenterOptions,
-    run_cpu_frame_presenter,
+    AppendBicubic, CpuFrame, CpuFrameFormat, DxcCompiler, EffectGraph, PresenterButtonState,
+    PresenterInputEvent, PresenterMouseButton, PresenterOptions,
+    run_cpu_frame_presenter_with_input,
 };
 use std::{
     collections::HashMap,
@@ -20,6 +24,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use tokio::sync::mpsc;
 
 #[derive(Debug, Parser)]
 #[command(name = "magpie")]
@@ -225,6 +230,20 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         println!("  restore token: refreshed in {}", config_path.display());
     }
 
+    let input_tx = if matches!(session.input_mode, InputMode::PortalRemoteDesktop) {
+        let source_size = session
+            .stream
+            .size
+            .unwrap_or((args.input_size.width, args.input_size.height));
+        Some(
+            start_input_forwarder(&session, source_size, graph.final_size)
+                .await
+                .context("starting portal input forwarder")?,
+        )
+    } else {
+        None
+    };
+
     let gst = GStreamerPipeWireConfig {
         pipewire_fd: session.pipewire_fd,
         stream: session.stream,
@@ -245,6 +264,7 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         run_presenter(
             GStreamerPipeWireCapture::new(gst),
             PresenterOptions::new("Magpie Linux", graph.final_size),
+            input_tx,
         )?;
     }
     Ok(())
@@ -515,17 +535,113 @@ fn run_capture_smoke(
     Ok(())
 }
 
-fn run_presenter(mut capture: GStreamerPipeWireCapture, options: PresenterOptions) -> Result<()> {
+fn run_presenter(
+    mut capture: GStreamerPipeWireCapture,
+    options: PresenterOptions,
+    input_tx: Option<mpsc::UnboundedSender<PresenterInputEvent>>,
+) -> Result<()> {
     capture.start().context("starting GStreamer capture")?;
-    run_cpu_frame_presenter(options, move || match capture.next_frame() {
-        Ok(Some(frame)) => captured_frame_to_cpu(frame).map(Some),
-        Ok(None) => {
-            thread::sleep(Duration::from_millis(4));
-            Ok(None)
-        }
-        Err(err) => Err(err.to_string()),
-    })
+    run_cpu_frame_presenter_with_input(
+        options,
+        move || match capture.next_frame() {
+            Ok(Some(frame)) => captured_frame_to_cpu(frame).map(Some),
+            Ok(None) => {
+                thread::sleep(Duration::from_millis(4));
+                Ok(None)
+            }
+            Err(err) => Err(err.to_string()),
+        },
+        move |event| {
+            if let Some(input_tx) = &input_tx {
+                input_tx
+                    .send(event)
+                    .map_err(|err| format!("input forwarder stopped: {err}"))?;
+            }
+            Ok(())
+        },
+    )
     .context("running wgpu presenter")
+}
+
+async fn start_input_forwarder(
+    session: &PortalSession,
+    source_size: (u32, u32),
+    dest_size: EffectGraphSize,
+) -> Result<mpsc::UnboundedSender<PresenterInputEvent>> {
+    let input = XdgRemoteDesktopInput::new(session)
+        .await
+        .context("connecting to RemoteDesktop input session")?;
+    let mapper = InputMapper {
+        source_size,
+        dest_size: (dest_size.width, dest_size.height),
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if let Err(err) = forward_input_event(&input, &mapper, event).await {
+                eprintln!("input forwarding failed: {err}");
+            }
+        }
+    });
+    Ok(tx)
+}
+
+async fn forward_input_event(
+    input: &XdgRemoteDesktopInput,
+    mapper: &InputMapper,
+    event: PresenterInputEvent,
+) -> std::result::Result<(), magpie_portal::PortalError> {
+    match event {
+        PresenterInputEvent::PointerMoved { x, y } => {
+            let position = mapper.dest_to_source(PointerPosition { x, y });
+            input.pointer_position(position).await
+        }
+        PresenterInputEvent::PointerButton { button, state } => {
+            input
+                .pointer_button(evdev_button(button), portal_button_state(state))
+                .await
+        }
+        PresenterInputEvent::MouseWheel { dx, dy } => input.pointer_axis(dx, dy).await,
+        PresenterInputEvent::Keyboard {
+            native_keycode,
+            state,
+            ..
+        } => {
+            if let Some(keycode) = native_keycode.and_then(xkb_to_evdev_keycode) {
+                input.keyboard_key(keycode, portal_key_state(state)).await?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn portal_button_state(state: PresenterButtonState) -> PointerButtonState {
+    match state {
+        PresenterButtonState::Pressed => PointerButtonState::Pressed,
+        PresenterButtonState::Released => PointerButtonState::Released,
+    }
+}
+
+fn portal_key_state(state: PresenterButtonState) -> KeyState {
+    match state {
+        PresenterButtonState::Pressed => KeyState::Pressed,
+        PresenterButtonState::Released => KeyState::Released,
+    }
+}
+
+fn evdev_button(button: PresenterMouseButton) -> u32 {
+    match button {
+        PresenterMouseButton::Left => 0x110,
+        PresenterMouseButton::Right => 0x111,
+        PresenterMouseButton::Middle => 0x112,
+        PresenterMouseButton::Back => 0x113,
+        PresenterMouseButton::Forward => 0x114,
+        PresenterMouseButton::Other(code) => code as u32,
+    }
+}
+
+fn xkb_to_evdev_keycode(xkb_keycode: u32) -> Option<u32> {
+    xkb_keycode.checked_sub(8)
 }
 
 fn captured_frame_to_cpu(frame: CapturedFrame) -> Result<CpuFrame, String> {
