@@ -6,6 +6,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -24,6 +25,18 @@ pub enum RenderError {
     },
     #[error("failed to read compiled SPIR-V: {0}")]
     ReadSpirv(io::Error),
+    #[error("failed to create presenter window: {0}")]
+    Window(String),
+    #[error("failed to create wgpu surface: {0}")]
+    Surface(String),
+    #[error("failed to select a wgpu adapter: {0}")]
+    Adapter(String),
+    #[error("failed to create wgpu device: {0}")]
+    Device(String),
+    #[error("presenter frame source failed: {0}")]
+    FrameSource(String),
+    #[error("invalid CPU frame: {0}")]
+    InvalidFrame(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +151,72 @@ pub fn preferred_texture_format() -> wgpu::TextureFormat {
 
 pub fn shader_source_from_spirv(bytes: &[u8]) -> wgpu::ShaderSource<'_> {
     wgpu::util::make_spirv(bytes)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuFrameFormat {
+    Rgba8,
+    Bgra8,
+}
+
+impl CpuFrameFormat {
+    fn texture_format(self) -> wgpu::TextureFormat {
+        match self {
+            Self::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+            Self::Bgra8 => wgpu::TextureFormat::Bgra8Unorm,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CpuFrame {
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub format: CpuFrameFormat,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PresenterOptions {
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl PresenterOptions {
+    pub fn new(title: impl Into<String>, size: EffectGraphSize) -> Self {
+        Self {
+            title: title.into(),
+            width: size.width.max(1),
+            height: size.height.max(1),
+        }
+    }
+}
+
+pub fn run_cpu_frame_presenter<F>(
+    options: PresenterOptions,
+    frame_source: F,
+) -> Result<(), RenderError>
+where
+    F: FnMut() -> Result<Option<CpuFrame>, String> + 'static,
+{
+    let event_loop =
+        winit::event_loop::EventLoop::new().map_err(|err| RenderError::Window(err.to_string()))?;
+    let mut app = CpuPresenterApp {
+        options,
+        frame_source,
+        presenter: None,
+        last_frame: None,
+        fatal_error: None,
+    };
+    event_loop
+        .run_app(&mut app)
+        .map_err(|err| RenderError::Window(err.to_string()))?;
+    if let Some(error) = app.fatal_error {
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -408,6 +487,421 @@ fn sanitize_file_name(name: &str) -> String {
         .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
         .collect()
 }
+
+struct CpuPresenterApp<F>
+where
+    F: FnMut() -> Result<Option<CpuFrame>, String> + 'static,
+{
+    options: PresenterOptions,
+    frame_source: F,
+    presenter: Option<WgpuCpuPresenter>,
+    last_frame: Option<CpuFrame>,
+    fatal_error: Option<RenderError>,
+}
+
+impl<F> winit::application::ApplicationHandler for CpuPresenterApp<F>
+where
+    F: FnMut() -> Result<Option<CpuFrame>, String> + 'static,
+{
+    fn resumed(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+        if self.presenter.is_some() {
+            return;
+        }
+
+        match WgpuCpuPresenter::new(event_loop, &self.options) {
+            Ok(presenter) => self.presenter = Some(presenter),
+            Err(err) => {
+                self.fatal_error = Some(err);
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &winit::event_loop::ActiveEventLoop,
+        window_id: winit::window::WindowId,
+        event: winit::event::WindowEvent,
+    ) {
+        let Some(presenter) = &mut self.presenter else {
+            return;
+        };
+        if presenter.window.id() != window_id {
+            return;
+        }
+
+        match event {
+            winit::event::WindowEvent::CloseRequested => event_loop.exit(),
+            winit::event::WindowEvent::Resized(size) => presenter.resize(size),
+            winit::event::WindowEvent::RedrawRequested => {
+                match (self.frame_source)() {
+                    Ok(Some(frame)) => self.last_frame = Some(frame),
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.fatal_error = Some(RenderError::FrameSource(err));
+                        event_loop.exit();
+                        return;
+                    }
+                }
+
+                if let Err(err) = presenter.render(self.last_frame.as_ref()) {
+                    self.fatal_error = Some(err);
+                    event_loop.exit();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &winit::event_loop::ActiveEventLoop) {
+        if let Some(presenter) = &self.presenter {
+            presenter.window.request_redraw();
+        }
+    }
+}
+
+struct WgpuCpuPresenter {
+    window: Arc<winit::window::Window>,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    uploaded: Option<UploadedFrame>,
+}
+
+impl WgpuCpuPresenter {
+    fn new(
+        event_loop: &winit::event_loop::ActiveEventLoop,
+        options: &PresenterOptions,
+    ) -> Result<Self, RenderError> {
+        let size = winit::dpi::PhysicalSize::new(options.width, options.height);
+        let attributes = winit::window::Window::default_attributes()
+            .with_title(options.title.clone())
+            .with_inner_size(size);
+        let window = Arc::new(
+            event_loop
+                .create_window(attributes)
+                .map_err(|err| RenderError::Window(err.to_string()))?,
+        );
+
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(|err| RenderError::Surface(err.to_string()))?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: Some(&surface),
+        }))
+        .map_err(|err| RenderError::Adapter(err.to_string()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("magpie-presenter-device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
+        .map_err(|err| RenderError::Device(err.to_string()))?;
+
+        let window_size = window.inner_size();
+        let mut config = surface
+            .get_default_config(
+                &adapter,
+                window_size.width.max(1),
+                window_size.height.max(1),
+            )
+            .ok_or_else(|| {
+                RenderError::Surface("surface is not supported by adapter".to_string())
+            })?;
+        config.present_mode = wgpu::PresentMode::AutoVsync;
+        surface.configure(&device, &config);
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("magpie-blit-bind-group-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("magpie-blit-pipeline-layout"),
+            bind_group_layouts: &[&bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("magpie-blit-shader"),
+            source: wgpu::ShaderSource::Wgsl(BLIT_SHADER.into()),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("magpie-blit-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("magpie-blit-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
+        Ok(Self {
+            window,
+            surface,
+            device,
+            queue,
+            config,
+            pipeline,
+            bind_group_layout,
+            sampler,
+            uploaded: None,
+        })
+    }
+
+    fn resize(&mut self, size: winit::dpi::PhysicalSize<u32>) {
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        self.config.width = size.width;
+        self.config.height = size.height;
+        self.surface.configure(&self.device, &self.config);
+    }
+
+    fn render(&mut self, frame: Option<&CpuFrame>) -> Result<(), RenderError> {
+        if let Some(frame) = frame {
+            self.upload_frame(frame)?;
+        }
+
+        let surface_texture = match self.surface.get_current_texture() {
+            Ok(texture) => texture,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(&self.device, &self.config);
+                return Ok(());
+            }
+            Err(wgpu::SurfaceError::Timeout) => return Ok(()),
+            Err(err) => return Err(RenderError::Surface(err.to_string())),
+        };
+        let view = surface_texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("magpie-presenter-encoder"),
+            });
+
+        {
+            let color_attachments = [Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })];
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("magpie-presenter-pass"),
+                color_attachments: &color_attachments,
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if let Some(uploaded) = &self.uploaded {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &uploaded.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
+
+        self.queue.submit([encoder.finish()]);
+        surface_texture.present();
+        Ok(())
+    }
+
+    fn upload_frame(&mut self, frame: &CpuFrame) -> Result<(), RenderError> {
+        validate_cpu_frame(frame)?;
+        let format = frame.format.texture_format();
+        let recreate = self
+            .uploaded
+            .as_ref()
+            .map(|uploaded| {
+                uploaded.width != frame.width
+                    || uploaded.height != frame.height
+                    || uploaded.format != format
+            })
+            .unwrap_or(true);
+
+        if recreate {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("magpie-cpu-frame-texture"),
+                size: wgpu::Extent3d {
+                    width: frame.width,
+                    height: frame.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("magpie-cpu-frame-bind-group"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            self.uploaded = Some(UploadedFrame {
+                width: frame.width,
+                height: frame.height,
+                format,
+                texture,
+                bind_group,
+            });
+        }
+
+        let uploaded = self.uploaded.as_ref().expect("uploaded texture exists");
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &uploaded.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &frame.data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(frame.stride as u32),
+                rows_per_image: Some(frame.height),
+            },
+            wgpu::Extent3d {
+                width: frame.width,
+                height: frame.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
+    }
+}
+
+struct UploadedFrame {
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+fn validate_cpu_frame(frame: &CpuFrame) -> Result<(), RenderError> {
+    if frame.width == 0 || frame.height == 0 {
+        return Err(RenderError::InvalidFrame(
+            "width and height must be non-zero".to_string(),
+        ));
+    }
+    let min_stride = frame.width as usize * 4;
+    if frame.stride < min_stride {
+        return Err(RenderError::InvalidFrame(format!(
+            "stride {} is smaller than row size {min_stride}",
+            frame.stride
+        )));
+    }
+    let required = frame
+        .stride
+        .saturating_mul(frame.height.saturating_sub(1) as usize)
+        .saturating_add(min_stride);
+    if frame.data.len() < required {
+        return Err(RenderError::InvalidFrame(format!(
+            "buffer has {} bytes but {required} are required",
+            frame.data.len()
+        )));
+    }
+    Ok(())
+}
+
+const BLIT_SHADER: &str = r#"
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    var uvs = array<vec2<f32>, 3>(
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(2.0, 1.0),
+        vec2<f32>(0.0, -1.0)
+    );
+
+    var output: VertexOutput;
+    output.position = vec4<f32>(positions[vertex_index], 0.0, 1.0);
+    output.uv = uvs[vertex_index];
+    return output;
+}
+
+@group(0) @binding(0) var source_texture: texture_2d<f32>;
+@group(0) @binding(1) var source_sampler: sampler;
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    return textureSample(source_texture, source_sampler, input.uv);
+}
+"#;
 
 #[allow(dead_code)]
 fn _format_name(format: EffectTextureFormat) -> &'static str {

@@ -24,6 +24,7 @@ gst = { package = "gstreamer", version = "0.24" }
 gst-app = { package = "gstreamer-app", version = "0.24" }
 gst-video = { package = "gstreamer-video", version = "0.24" }
 meval = "0.2"
+pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 thiserror = "2"
@@ -32,4 +33,5 @@ toml = "0.8"
 tracing = "0.1"
 walkdir = "2"
 wgpu = { version = "26", features = ["spirv", "wgsl"] }
+winit = "0.30"
 zbus = { version = "5.16", default-features = false, features = ["tokio"] }
