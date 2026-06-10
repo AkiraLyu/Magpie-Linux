@@ -78,6 +78,12 @@ struct ScaleArgs {
     /// Disable input forwarding.
     #[arg(long)]
     no_input: bool,
+    /// Limit capture/presenter output FPS.
+    #[arg(long)]
+    fps_limit: Option<f32>,
+    /// Crop capture frames as left,top,width,height.
+    #[arg(long, value_parser = parse_crop)]
+    crop: Option<[u32; 4]>,
     /// Start GStreamer and capture this many frames before exiting.
     #[arg(long, default_value_t = 0)]
     capture_smoke_frames: u32,
@@ -174,6 +180,15 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         "  target: {}x{}",
         args.target_size.width, args.target_size.height
     );
+    if let Some(fps_limit) = args.fps_limit.or(config.capture.fps_limit) {
+        println!("  fps limit: {fps_limit}");
+    }
+    if let Some(crop) = args.crop.or(config.capture.crop) {
+        println!(
+            "  crop: left={} top={} width={} height={}",
+            crop[0], crop[1], crop[2], crop[3]
+        );
+    }
     for (idx, node) in graph.nodes.iter().enumerate() {
         let suffix = if node.appended { " (auto Bicubic)" } else { "" };
         println!(
@@ -199,10 +214,16 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     } else {
         config.input.clone()
     };
-    let capture = CaptureOptions {
+    let mut capture = CaptureOptions {
         fps_limit: config.capture.fps_limit,
         ..config.capture.clone()
     };
+    if let Some(fps_limit) = args.fps_limit {
+        capture.fps_limit = Some(fps_limit);
+    }
+    if let Some(crop) = args.crop {
+        capture.crop = Some(crop);
+    }
 
     let portal = XdgDesktopPortalClient::new();
     let session = portal
@@ -475,6 +496,22 @@ fn parse_size(value: &str) -> Result<EffectGraphSize, String> {
         width.parse::<u32>().map_err(|err| err.to_string())?,
         height.parse::<u32>().map_err(|err| err.to_string())?,
     ))
+}
+
+fn parse_crop(value: &str) -> Result<[u32; 4], String> {
+    let parts = value
+        .split([',', 'x', 'X'])
+        .map(str::trim)
+        .map(str::parse::<u32>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())?;
+    let [left, top, width, height]: [u32; 4] = parts
+        .try_into()
+        .map_err(|_| "expected crop like left,top,width,height".to_string())?;
+    if width == 0 || height == 0 {
+        return Err("crop width and height must be non-zero".to_string());
+    }
+    Ok([left, top, width, height])
 }
 
 fn format_mode(mode: &ScalingMode) -> String {
