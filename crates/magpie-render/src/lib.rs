@@ -184,6 +184,7 @@ pub struct PresenterOptions {
     pub title: String,
     pub width: u32,
     pub height: u32,
+    pub filter: PresenterFilter,
 }
 
 impl PresenterOptions {
@@ -192,6 +193,29 @@ impl PresenterOptions {
             title: title.into(),
             width: size.width.max(1),
             height: size.height.max(1),
+            filter: PresenterFilter::Linear,
+        }
+    }
+
+    pub fn with_filter(mut self, filter: PresenterFilter) -> Self {
+        self.filter = filter;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresenterFilter {
+    Nearest,
+    Linear,
+    Bicubic,
+}
+
+impl PresenterFilter {
+    fn shader_mode(self) -> u32 {
+        match self {
+            Self::Nearest => 0,
+            Self::Linear => 1,
+            Self::Bicubic => 2,
         }
     }
 }
@@ -709,6 +733,7 @@ struct WgpuCpuPresenter {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    filter_buffer: wgpu::Buffer,
     uploaded: Option<UploadedFrame>,
 }
 
@@ -778,6 +803,16 @@ impl WgpuCpuPresenter {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -824,6 +859,15 @@ impl WgpuCpuPresenter {
             mipmap_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
+        let filter_uniform = filter_uniform_bytes(options.filter);
+        let filter_buffer = {
+            use wgpu::util::DeviceExt;
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("magpie-presenter-filter"),
+                contents: &filter_uniform,
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        };
 
         Ok(Self {
             window,
@@ -834,6 +878,7 @@ impl WgpuCpuPresenter {
             pipeline,
             bind_group_layout,
             sampler,
+            filter_buffer,
             uploaded: None,
         })
     }
@@ -940,6 +985,10 @@ impl WgpuCpuPresenter {
                         binding: 1,
                         resource: wgpu::BindingResource::Sampler(&self.sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.filter_buffer.as_entire_binding(),
+                    },
                 ],
             });
             self.uploaded = Some(UploadedFrame {
@@ -1009,7 +1058,17 @@ fn validate_cpu_frame(frame: &CpuFrame) -> Result<(), RenderError> {
     Ok(())
 }
 
+fn filter_uniform_bytes(filter: PresenterFilter) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    bytes[0..4].copy_from_slice(&filter.shader_mode().to_ne_bytes());
+    bytes
+}
+
 const BLIT_SHADER: &str = r#"
+struct FilterUniform {
+    mode: u32,
+};
+
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -1036,9 +1095,62 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 
 @group(0) @binding(0) var source_texture: texture_2d<f32>;
 @group(0) @binding(1) var source_sampler: sampler;
+@group(0) @binding(2) var<uniform> filter_uniform: FilterUniform;
+
+fn clamp_coord(coord: vec2<i32>, dims: vec2<i32>) -> vec2<i32> {
+    return clamp(coord, vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
+}
+
+fn sample_nearest(uv: vec2<f32>) -> vec4<f32> {
+    let dims_u = textureDimensions(source_texture);
+    let dims = vec2<i32>(dims_u);
+    let coord = clamp_coord(vec2<i32>(floor(uv * vec2<f32>(dims_u))), dims);
+    return textureLoad(source_texture, coord, 0);
+}
+
+fn cubic_weight(x_in: f32) -> f32 {
+    let x = abs(x_in);
+    let x2 = x * x;
+    let x3 = x2 * x;
+    if (x < 1.0) {
+        return 1.5 * x3 - 2.5 * x2 + 1.0;
+    }
+    if (x < 2.0) {
+        return -0.5 * x3 + 2.5 * x2 - 4.0 * x + 2.0;
+    }
+    return 0.0;
+}
+
+fn sample_bicubic(uv: vec2<f32>) -> vec4<f32> {
+    let dims_u = textureDimensions(source_texture);
+    let dims = vec2<i32>(dims_u);
+    let pos = uv * vec2<f32>(dims_u) - vec2<f32>(0.5, 0.5);
+    let base = vec2<i32>(floor(pos));
+    let frac = fract(pos);
+
+    var color = vec4<f32>(0.0);
+    var total = 0.0;
+    for (var y = -1; y <= 2; y = y + 1) {
+        let wy = cubic_weight(f32(y) - frac.y);
+        for (var x = -1; x <= 2; x = x + 1) {
+            let wx = cubic_weight(f32(x) - frac.x);
+            let weight = wx * wy;
+            let coord = clamp_coord(base + vec2<i32>(x, y), dims);
+            color = color + textureLoad(source_texture, coord, 0) * weight;
+            total = total + weight;
+        }
+    }
+    return color / max(total, 0.00001);
+}
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    if (filter_uniform.mode == 0u) {
+        return sample_nearest(input.uv);
+    }
+    if (filter_uniform.mode == 2u) {
+        return sample_bicubic(input.uv);
+    }
     return textureSample(source_texture, source_sampler, input.uv);
 }
 "#;
