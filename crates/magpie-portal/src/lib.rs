@@ -1,14 +1,47 @@
 use async_trait::async_trait;
-use magpie_core::{CaptureOptions, InputMode};
+use futures_util::StreamExt;
+use magpie_core::{CaptureOptions, InputMode, config::CursorMode};
+use std::{
+    collections::HashMap,
+    os::fd::IntoRawFd,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use zbus::{
+    Connection, Proxy,
+    zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value},
+};
+
+const PORTAL_DESTINATION: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const REMOTE_DESKTOP_IFACE: &str = "org.freedesktop.portal.RemoteDesktop";
+const SCREEN_CAST_IFACE: &str = "org.freedesktop.portal.ScreenCast";
+const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
+
+static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, thiserror::Error)]
 pub enum PortalError {
     #[error("portal backend is not enabled in this build")]
     BackendDisabled,
+    #[error("D-Bus portal error: {0}")]
+    Dbus(#[from] zbus::Error),
+    #[error("D-Bus variant error: {0}")]
+    Variant(#[from] zbus::zvariant::Error),
+    #[error("portal request was cancelled or denied with response code {0}")]
+    RequestDenied(u32),
+    #[error("portal response did not include a session handle")]
+    MissingSessionHandle,
     #[error("the selected portal session did not return a PipeWire stream")]
     MissingStream,
+    #[error("portal response did not include a PipeWire fd")]
+    MissingPipeWireFd,
     #[error("input mode `{0:?}` is not supported by this portal backend")]
     UnsupportedInputMode(InputMode),
+    #[error("portal response field `{field}` had an unexpected shape: {message}")]
+    UnexpectedField {
+        field: &'static str,
+        message: String,
+    },
     #[error("portal request failed: {0}")]
     Request(String),
 }
@@ -40,6 +73,7 @@ impl PortalStream {
 #[derive(Debug, Clone)]
 pub struct PortalSession {
     pub pipewire_fd: i32,
+    pub session_handle: String,
     pub stream: PortalStream,
     pub restore_token: Option<String>,
     pub input_mode: InputMode,
@@ -93,6 +127,88 @@ pub trait PortalInput: Send + Sync {
     async fn keyboard_key(&self, keycode: u32, state: KeyState) -> Result<(), PortalError>;
 }
 
+#[derive(Debug, Clone)]
+pub struct XdgDesktopPortalClient {
+    parent_window: String,
+    persist_mode: u32,
+}
+
+impl Default for XdgDesktopPortalClient {
+    fn default() -> Self {
+        Self {
+            parent_window: String::new(),
+            persist_mode: 2,
+        }
+    }
+}
+
+impl XdgDesktopPortalClient {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_parent_window(mut self, parent_window: impl Into<String>) -> Self {
+        self.parent_window = parent_window.into();
+        self
+    }
+
+    pub fn with_persist_mode(mut self, persist_mode: u32) -> Self {
+        self.persist_mode = persist_mode;
+        self
+    }
+}
+
+#[async_trait]
+impl PortalClient for XdgDesktopPortalClient {
+    async fn start_window_session(
+        &self,
+        capture: &CaptureOptions,
+        input_mode: InputMode,
+    ) -> Result<PortalSession, PortalError> {
+        let connection = Connection::session().await?;
+        let remote = portal_proxy(&connection, REMOTE_DESKTOP_IFACE).await?;
+        let screencast = portal_proxy(&connection, SCREEN_CAST_IFACE).await?;
+
+        let session_handle = create_remote_desktop_session(&connection, &remote).await?;
+        if matches!(input_mode, InputMode::PortalRemoteDesktop) {
+            select_devices(
+                &connection,
+                &remote,
+                &session_handle,
+                capture.restore_token.as_deref(),
+                self.persist_mode,
+            )
+            .await?;
+        }
+        select_window_source(&connection, &screencast, &session_handle, capture).await?;
+
+        let start = start_remote_desktop_session(
+            &connection,
+            &remote,
+            &session_handle,
+            &self.parent_window,
+        )
+        .await?;
+        let stream = start
+            .streams
+            .iter()
+            .find(|stream| stream.source_type == PortalSourceType::Window)
+            .cloned()
+            .or_else(|| start.streams.first().cloned())
+            .ok_or(PortalError::MissingStream)?;
+        let fd = open_pipewire_remote(&screencast, &session_handle).await?;
+
+        let fd: std::os::fd::OwnedFd = fd.into();
+        Ok(PortalSession {
+            pipewire_fd: fd.into_raw_fd(),
+            session_handle: session_handle.to_string(),
+            stream,
+            restore_token: start.restore_token,
+            input_mode,
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct DisabledPortalClient;
 
@@ -104,6 +220,109 @@ impl PortalClient for DisabledPortalClient {
         _input_mode: InputMode,
     ) -> Result<PortalSession, PortalError> {
         Err(PortalError::BackendDisabled)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct XdgRemoteDesktopInput {
+    connection: Connection,
+    session_handle: OwnedObjectPath,
+    stream_node_id: Option<u32>,
+}
+
+impl XdgRemoteDesktopInput {
+    pub async fn new(session: &PortalSession) -> Result<Self, PortalError> {
+        let connection = Connection::session().await?;
+        Ok(Self {
+            connection,
+            session_handle: ObjectPath::try_from(session.session_handle.as_str())?.into(),
+            stream_node_id: session.stream.node_id,
+        })
+    }
+
+    async fn proxy(&self) -> Result<Proxy<'_>, PortalError> {
+        portal_proxy(&self.connection, REMOTE_DESKTOP_IFACE).await
+    }
+}
+
+#[async_trait]
+impl PortalInput for XdgRemoteDesktopInput {
+    async fn pointer_motion(&self, motion: PointerMotion) -> Result<(), PortalError> {
+        let proxy = self.proxy().await?;
+        let _: () = proxy
+            .call(
+                "NotifyPointerMotion",
+                &(
+                    self.session_handle.clone(),
+                    empty_options(),
+                    motion.dx,
+                    motion.dy,
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn pointer_position(&self, position: PointerPosition) -> Result<(), PortalError> {
+        let stream = self.stream_node_id.ok_or(PortalError::MissingStream)?;
+        let proxy = self.proxy().await?;
+        let _: () = proxy
+            .call(
+                "NotifyPointerMotionAbsolute",
+                &(
+                    self.session_handle.clone(),
+                    empty_options(),
+                    stream,
+                    position.x,
+                    position.y,
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn pointer_button(
+        &self,
+        button: u32,
+        state: PointerButtonState,
+    ) -> Result<(), PortalError> {
+        let proxy = self.proxy().await?;
+        let state = match state {
+            PointerButtonState::Released => 0u32,
+            PointerButtonState::Pressed => 1u32,
+        };
+        let _: () = proxy
+            .call(
+                "NotifyPointerButton",
+                &(
+                    self.session_handle.clone(),
+                    empty_options(),
+                    button as i32,
+                    state,
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn keyboard_key(&self, keycode: u32, state: KeyState) -> Result<(), PortalError> {
+        let proxy = self.proxy().await?;
+        let state = match state {
+            KeyState::Released => 0u32,
+            KeyState::Pressed => 1u32,
+        };
+        let _: () = proxy
+            .call(
+                "NotifyKeyboardKeycode",
+                &(
+                    self.session_handle.clone(),
+                    empty_options(),
+                    keycode as i32,
+                    state,
+                ),
+            )
+            .await?;
+        Ok(())
     }
 }
 
@@ -130,4 +349,214 @@ impl InputMapper {
             y: sy.clamp(0.0, self.source_size.1.saturating_sub(1) as f64),
         }
     }
+}
+
+#[derive(Debug)]
+struct PortalStartResponse {
+    streams: Vec<PortalStream>,
+    restore_token: Option<String>,
+}
+
+async fn portal_proxy<'a>(
+    connection: &'a Connection,
+    interface: &'a str,
+) -> Result<Proxy<'a>, PortalError> {
+    Ok(Proxy::new(connection, PORTAL_DESTINATION, PORTAL_PATH, interface).await?)
+}
+
+async fn create_remote_desktop_session(
+    connection: &Connection,
+    remote: &Proxy<'_>,
+) -> Result<OwnedObjectPath, PortalError> {
+    let mut options = empty_options();
+    options.insert("handle_token", Value::from(next_token("create_request")));
+    options.insert(
+        "session_handle_token",
+        Value::from(next_token("remote_session")),
+    );
+    let handle: OwnedObjectPath = remote.call("CreateSession", &(options)).await?;
+    let response = wait_response(connection, &handle).await?;
+    let session_handle = value_as::<String>(&response.results, "session_handle")?
+        .ok_or(PortalError::MissingSessionHandle)?;
+    Ok(ObjectPath::try_from(session_handle.as_str())?.into())
+}
+
+async fn select_devices(
+    connection: &Connection,
+    remote: &Proxy<'_>,
+    session_handle: &OwnedObjectPath,
+    restore_token: Option<&str>,
+    persist_mode: u32,
+) -> Result<(), PortalError> {
+    let mut options = empty_options();
+    options.insert("handle_token", Value::from(next_token("devices_request")));
+    options.insert("types", Value::from(1u32 | 2u32));
+    options.insert("persist_mode", Value::from(persist_mode));
+    if let Some(restore_token) = restore_token {
+        options.insert("restore_token", Value::from(restore_token.to_string()));
+    }
+    let handle: OwnedObjectPath = remote
+        .call("SelectDevices", &(session_handle.clone(), options))
+        .await?;
+    wait_response(connection, &handle).await?;
+    Ok(())
+}
+
+async fn select_window_source(
+    connection: &Connection,
+    screencast: &Proxy<'_>,
+    session_handle: &OwnedObjectPath,
+    capture: &CaptureOptions,
+) -> Result<(), PortalError> {
+    let mut options = empty_options();
+    options.insert("handle_token", Value::from(next_token("sources_request")));
+    options.insert("types", Value::from(2u32));
+    options.insert("multiple", Value::from(false));
+    options.insert(
+        "cursor_mode",
+        Value::from(cursor_mode_flag(&capture.cursor_mode)),
+    );
+    if let Some(restore_token) = &capture.restore_token {
+        options.insert("restore_token", Value::from(restore_token.clone()));
+    }
+    let handle: OwnedObjectPath = screencast
+        .call("SelectSources", &(session_handle.clone(), options))
+        .await?;
+    wait_response(connection, &handle).await?;
+    Ok(())
+}
+
+async fn start_remote_desktop_session(
+    connection: &Connection,
+    remote: &Proxy<'_>,
+    session_handle: &OwnedObjectPath,
+    parent_window: &str,
+) -> Result<PortalStartResponse, PortalError> {
+    let mut options = empty_options();
+    options.insert("handle_token", Value::from(next_token("start_request")));
+    let handle: OwnedObjectPath = remote
+        .call(
+            "Start",
+            &(session_handle.clone(), parent_window.to_string(), options),
+        )
+        .await?;
+    let response = wait_response(connection, &handle).await?;
+    let streams =
+        value_as::<Vec<(u32, HashMap<String, OwnedValue>)>>(&response.results, "streams")?
+            .unwrap_or_default()
+            .into_iter()
+            .map(stream_from_portal)
+            .collect::<Result<Vec<_>, _>>()?;
+    let restore_token = value_as::<String>(&response.results, "restore_token")?;
+    Ok(PortalStartResponse {
+        streams,
+        restore_token,
+    })
+}
+
+async fn open_pipewire_remote(
+    screencast: &Proxy<'_>,
+    session_handle: &OwnedObjectPath,
+) -> Result<OwnedFd, PortalError> {
+    let fd: OwnedFd = screencast
+        .call(
+            "OpenPipeWireRemote",
+            &(session_handle.clone(), empty_options()),
+        )
+        .await?;
+    Ok(fd)
+}
+
+struct RequestResponse {
+    results: HashMap<String, OwnedValue>,
+}
+
+async fn wait_response(
+    connection: &Connection,
+    handle: &OwnedObjectPath,
+) -> Result<RequestResponse, PortalError> {
+    let request = Proxy::new(
+        connection,
+        PORTAL_DESTINATION,
+        handle.as_str(),
+        REQUEST_IFACE,
+    )
+    .await?;
+    let mut signals = request.receive_signal("Response").await?;
+    let message = signals
+        .next()
+        .await
+        .ok_or_else(|| PortalError::Request("portal request signal stream ended".to_string()))?;
+    let (response, results): (u32, HashMap<String, OwnedValue>) = message.body().deserialize()?;
+    if response != 0 {
+        return Err(PortalError::RequestDenied(response));
+    }
+    Ok(RequestResponse { results })
+}
+
+fn stream_from_portal(
+    (node_id, props): (u32, HashMap<String, OwnedValue>),
+) -> Result<PortalStream, PortalError> {
+    let source_type = value_as::<u32>(&props, "source_type")?
+        .map(source_type_from_flag)
+        .unwrap_or(PortalSourceType::Window);
+    let size = value_as::<(i32, i32)>(&props, "size")?.and_then(|(width, height)| {
+        if width > 0 && height > 0 {
+            Some((width as u32, height as u32))
+        } else {
+            None
+        }
+    });
+    Ok(PortalStream {
+        node_id: Some(node_id),
+        pipewire_serial: value_as::<u64>(&props, "pipewire-serial")?,
+        mapping_id: value_as::<String>(&props, "mapping_id")?,
+        size,
+        source_type,
+    })
+}
+
+fn source_type_from_flag(flag: u32) -> PortalSourceType {
+    match flag {
+        1 => PortalSourceType::Monitor,
+        4 => PortalSourceType::Virtual,
+        _ => PortalSourceType::Window,
+    }
+}
+
+fn cursor_mode_flag(cursor_mode: &CursorMode) -> u32 {
+    match cursor_mode {
+        CursorMode::Hidden => 1,
+        CursorMode::Embedded => 2,
+        CursorMode::Metadata => 4,
+    }
+}
+
+fn empty_options<'a>() -> HashMap<&'a str, Value<'a>> {
+    HashMap::new()
+}
+
+fn value_as<T>(
+    results: &HashMap<String, OwnedValue>,
+    key: &'static str,
+) -> Result<Option<T>, PortalError>
+where
+    T: TryFrom<OwnedValue>,
+    T::Error: std::fmt::Display,
+{
+    let Some(value) = results.get(key) else {
+        return Ok(None);
+    };
+    let value = value.try_clone()?;
+    T::try_from(value)
+        .map(Some)
+        .map_err(|err| PortalError::UnexpectedField {
+            field: key,
+            message: err.to_string(),
+        })
+}
+
+fn next_token(prefix: &str) -> String {
+    let value = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("magpie_{prefix}_{value}")
 }
