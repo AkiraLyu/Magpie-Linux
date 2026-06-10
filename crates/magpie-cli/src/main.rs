@@ -250,6 +250,8 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         pipewire_fd: session.pipewire_fd,
         stream: session.stream,
         prefer_dmabuf: true,
+        fps_limit: capture.fps_limit,
+        crop: capture.crop,
     };
     println!(
         "GStreamer pipeline: {}",

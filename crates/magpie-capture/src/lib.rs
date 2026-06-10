@@ -1,6 +1,6 @@
 use gst::prelude::*;
 use magpie_portal::PortalStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
@@ -22,6 +22,12 @@ pub enum CaptureError {
     BufferMap(String),
     #[error("unsupported GStreamer video format `{0}`")]
     UnsupportedFormat(String),
+    #[error("invalid crop rectangle {crop:?} for frame size {width}x{height}")]
+    InvalidCrop {
+        crop: [u32; 4],
+        width: u32,
+        height: u32,
+    },
     #[error("capture backend error: {0}")]
     Backend(String),
 }
@@ -64,6 +70,9 @@ pub struct GStreamerPipeWireConfig {
     pub pipewire_fd: i32,
     pub stream: PortalStream,
     pub prefer_dmabuf: bool,
+    pub fps_limit: Option<f32>,
+    /// Crop rectangle as [left, top, width, height] in captured stream pixels.
+    pub crop: Option<[u32; 4]>,
 }
 
 impl GStreamerPipeWireConfig {
@@ -91,6 +100,7 @@ pub struct GStreamerPipeWireCapture {
     pub config: GStreamerPipeWireConfig,
     pipeline: Option<gst::Pipeline>,
     appsink: Option<gst_app::AppSink>,
+    last_emit: Option<Instant>,
 }
 
 impl std::fmt::Debug for GStreamerPipeWireCapture {
@@ -108,6 +118,7 @@ impl GStreamerPipeWireCapture {
             config,
             pipeline: None,
             appsink: None,
+            last_emit: None,
         }
     }
 }
@@ -154,6 +165,12 @@ impl CaptureSource for GStreamerPipeWireCapture {
     }
 
     fn next_frame(&mut self) -> Result<Option<CapturedFrame>, CaptureError> {
+        if let (Some(interval), Some(last_emit)) = (self.min_frame_interval(), self.last_emit)
+            && last_emit.elapsed() < interval
+        {
+            return Ok(None);
+        }
+
         let Some(appsink) = &self.appsink else {
             return Ok(None);
         };
@@ -161,7 +178,22 @@ impl CaptureSource for GStreamerPipeWireCapture {
             return Ok(None);
         };
 
-        sample_to_frame(&sample).map(Some)
+        let mut frame = sample_to_frame(&sample)?;
+        if let Some(crop) = self.config.crop {
+            frame = crop_frame(frame, crop)?;
+        }
+        self.last_emit = Some(Instant::now());
+        Ok(Some(frame))
+    }
+}
+
+impl GStreamerPipeWireCapture {
+    fn min_frame_interval(&self) -> Option<Duration> {
+        let fps = self.config.fps_limit?;
+        if fps <= 0.0 || !fps.is_finite() {
+            return None;
+        }
+        Some(Duration::from_secs_f64(1.0 / fps as f64))
     }
 }
 
@@ -192,4 +224,94 @@ fn sample_to_frame(sample: &gst::Sample) -> Result<CapturedFrame, CaptureError> 
         pts: buffer.pts().map(|pts| Duration::from_nanos(pts.nseconds())),
         data: FrameData::Cpu(data),
     })
+}
+
+fn crop_frame(frame: CapturedFrame, crop: [u32; 4]) -> Result<CapturedFrame, CaptureError> {
+    let [left, top, width, height] = crop;
+    let right = left.checked_add(width);
+    let bottom = top.checked_add(height);
+    if width == 0
+        || height == 0
+        || right.is_none_or(|right| right > frame.width)
+        || bottom.is_none_or(|bottom| bottom > frame.height)
+    {
+        return Err(CaptureError::InvalidCrop {
+            crop,
+            width: frame.width,
+            height: frame.height,
+        });
+    }
+
+    let FrameData::Cpu(data) = frame.data else {
+        return Err(CaptureError::Backend(
+            "cropping DMABuf frames is not implemented".to_string(),
+        ));
+    };
+
+    let bytes_per_pixel = 4usize;
+    let row_bytes = width as usize * bytes_per_pixel;
+    let mut cropped = Vec::with_capacity(row_bytes * height as usize);
+    for row in 0..height as usize {
+        let src_start = (top as usize + row) * frame.stride + left as usize * bytes_per_pixel;
+        let src_end = src_start + row_bytes;
+        cropped.extend_from_slice(&data[src_start..src_end]);
+    }
+
+    Ok(CapturedFrame {
+        width,
+        height,
+        format: frame.format,
+        stride: row_bytes,
+        pts: frame.pts,
+        data: FrameData::Cpu(cropped),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crops_cpu_frames() {
+        let frame = CapturedFrame {
+            width: 4,
+            height: 3,
+            format: PixelFormat::Rgba8,
+            stride: 16,
+            pts: None,
+            data: FrameData::Cpu((0u8..48).collect()),
+        };
+
+        let cropped = crop_frame(frame, [1, 1, 2, 2]).unwrap();
+
+        assert_eq!(cropped.width, 2);
+        assert_eq!(cropped.height, 2);
+        assert_eq!(cropped.stride, 8);
+        let FrameData::Cpu(data) = cropped.data else {
+            panic!("expected CPU frame");
+        };
+        assert_eq!(
+            data,
+            vec![
+                20, 21, 22, 23, 24, 25, 26, 27, 36, 37, 38, 39, 40, 41, 42, 43
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_crop() {
+        let frame = CapturedFrame {
+            width: 4,
+            height: 3,
+            format: PixelFormat::Rgba8,
+            stride: 16,
+            pts: None,
+            data: FrameData::Cpu(vec![0; 48]),
+        };
+
+        assert!(matches!(
+            crop_frame(frame, [3, 2, 2, 2]),
+            Err(CaptureError::InvalidCrop { .. })
+        ));
+    }
 }
