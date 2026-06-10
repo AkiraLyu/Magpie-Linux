@@ -14,7 +14,7 @@ use magpie_portal::{
 };
 use magpie_render::{
     AppendBicubic, CpuFrame, CpuFrameFormat, DxcCompiler, EffectGraph, PresenterButtonState,
-    PresenterInputEvent, PresenterMouseButton, PresenterOptions,
+    PresenterFilter, PresenterInputEvent, PresenterMouseButton, PresenterOptions,
     run_cpu_frame_presenter_with_input,
 };
 use std::{
@@ -187,6 +187,8 @@ async fn scale(args: ScaleArgs) -> Result<()> {
             node.output_size.height
         );
     }
+    let presenter_filter = presenter_filter_for_graph(&graph);
+    println!("  presenter filter: {presenter_filter:?}");
 
     if args.dry_run {
         return Ok(());
@@ -263,7 +265,7 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     } else {
         run_presenter(
             GStreamerPipeWireCapture::new(gst),
-            PresenterOptions::new("Magpie Linux", graph.final_size),
+            PresenterOptions::new("Magpie Linux", graph.final_size).with_filter(presenter_filter),
             input_tx,
         )?;
     }
@@ -509,6 +511,23 @@ fn write_report(path: &Path, compile: bool, rows: &[(String, String, String)]) -
     }
     fs::write(path, text)?;
     Ok(())
+}
+
+fn presenter_filter_for_graph(graph: &EffectGraph) -> PresenterFilter {
+    if graph
+        .nodes
+        .last()
+        .map(|node| node.option.name.eq_ignore_ascii_case("Bicubic"))
+        .unwrap_or(false)
+    {
+        return PresenterFilter::Bicubic;
+    }
+
+    if graph.nodes.len() == 1 && graph.nodes[0].option.name.eq_ignore_ascii_case("Nearest") {
+        return PresenterFilter::Nearest;
+    }
+
+    PresenterFilter::Linear
 }
 
 fn run_capture_smoke(
