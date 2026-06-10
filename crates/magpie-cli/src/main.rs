@@ -9,7 +9,10 @@ use magpie_core::{
     ScalingType, default_scaling_modes,
 };
 use magpie_portal::{PortalClient, XdgDesktopPortalClient};
-use magpie_render::{AppendBicubic, DxcCompiler, EffectGraph};
+use magpie_render::{
+    AppendBicubic, CpuFrame, CpuFrameFormat, DxcCompiler, EffectGraph, PresenterOptions,
+    run_cpu_frame_presenter,
+};
 use std::{
     collections::HashMap,
     fs,
@@ -239,9 +242,10 @@ async fn scale(args: ScaleArgs) -> Result<()> {
             Duration::from_millis(args.capture_timeout_ms),
         )?;
     } else {
-        println!(
-            "Capture session is ready. Presenter/window loop is the next implementation step."
-        );
+        run_presenter(
+            GStreamerPipeWireCapture::new(gst),
+            PresenterOptions::new("Magpie Linux", graph.final_size),
+        )?;
     }
     Ok(())
 }
@@ -509,6 +513,36 @@ fn run_capture_smoke(
         bail!("captured {received}/{frame_count} frames before timeout");
     }
     Ok(())
+}
+
+fn run_presenter(mut capture: GStreamerPipeWireCapture, options: PresenterOptions) -> Result<()> {
+    capture.start().context("starting GStreamer capture")?;
+    run_cpu_frame_presenter(options, move || match capture.next_frame() {
+        Ok(Some(frame)) => captured_frame_to_cpu(frame).map(Some),
+        Ok(None) => {
+            thread::sleep(Duration::from_millis(4));
+            Ok(None)
+        }
+        Err(err) => Err(err.to_string()),
+    })
+    .context("running wgpu presenter")
+}
+
+fn captured_frame_to_cpu(frame: CapturedFrame) -> Result<CpuFrame, String> {
+    let format = match frame.format {
+        PixelFormat::Rgba8 => CpuFrameFormat::Rgba8,
+        PixelFormat::Bgra8 => CpuFrameFormat::Bgra8,
+    };
+    let FrameData::Cpu(data) = frame.data else {
+        return Err("DMABuf direct presenter import is not implemented yet".to_string());
+    };
+    Ok(CpuFrame {
+        width: frame.width,
+        height: frame.height,
+        stride: frame.stride,
+        format,
+        data,
+    })
 }
 
 fn format_frame(frame: &CapturedFrame) -> String {
