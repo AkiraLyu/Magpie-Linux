@@ -1,6 +1,7 @@
 use magpie_core::{
     EffectDesc, EffectError, EffectGraphSize, EffectLibrary, EffectOption, EffectPassDesc,
-    EffectPassStyle, EffectTextureFormat, ScalingType, calc_output_size,
+    EffectPassStyle, EffectSamplerDesc, EffectTextureFormat, ScalingType, calc_output_size,
+    calc_texture_sizes,
 };
 use std::{
     fs, io,
@@ -125,7 +126,20 @@ impl EffectGraph {
 pub struct CompiledEffectPass {
     pub effect_name: String,
     pub pass_index: u32,
+    pub inputs: Vec<usize>,
+    pub outputs: Vec<usize>,
+    pub num_threads: [u32; 3],
+    pub block_size: [u32; 2],
+    pub style: EffectPassStyle,
     pub spirv: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledEffectTexture {
+    pub name: String,
+    pub size: Option<EffectGraphSize>,
+    pub format: EffectTextureFormat,
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +148,8 @@ pub struct CompiledEffectNode {
     pub input_size: EffectGraphSize,
     pub output_size: EffectGraphSize,
     pub appended: bool,
+    pub textures: Vec<CompiledEffectTexture>,
+    pub samplers: Vec<EffectSamplerDesc>,
     pub passes: Vec<CompiledEffectPass>,
 }
 
@@ -373,6 +389,19 @@ impl DxcCompiler {
     pub fn compile_graph(&self, graph: &EffectGraph) -> Result<CompiledEffectGraph, RenderError> {
         let mut nodes = Vec::with_capacity(graph.nodes.len());
         for node in &graph.nodes {
+            let texture_sizes = calc_texture_sizes(&node.desc, node.input_size, node.output_size)?;
+            let textures = node
+                .desc
+                .textures
+                .iter()
+                .zip(texture_sizes)
+                .map(|(texture, size)| CompiledEffectTexture {
+                    name: texture.name.clone(),
+                    size,
+                    format: texture.format,
+                    source: texture.source.clone(),
+                })
+                .collect();
             let sources = generate_pass_sources(
                 &node.desc,
                 ShaderGenerationOptions {
@@ -381,10 +410,15 @@ impl DxcCompiler {
                 },
             )?;
             let mut passes = Vec::with_capacity(sources.len());
-            for source in &sources {
+            for (pass_desc, source) in node.desc.passes.iter().zip(&sources) {
                 passes.push(CompiledEffectPass {
                     effect_name: source.effect_name.clone(),
                     pass_index: source.pass_index,
+                    inputs: pass_desc.inputs.clone(),
+                    outputs: pass_desc.outputs.clone(),
+                    num_threads: pass_desc.num_threads,
+                    block_size: pass_desc.block_size,
+                    style: pass_desc.style,
                     spirv: self.compile_pass(source)?,
                 });
             }
@@ -393,6 +427,8 @@ impl DxcCompiler {
                 input_size: node.input_size,
                 output_size: node.output_size,
                 appended: node.appended,
+                textures,
+                samplers: node.desc.samplers.clone(),
                 passes,
             });
         }
