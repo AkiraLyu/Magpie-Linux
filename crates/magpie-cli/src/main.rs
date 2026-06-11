@@ -214,7 +214,8 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     let presenter_filter = presenter_filter_for_graph(&graph);
     println!("  presenter filter: {presenter_filter:?}");
 
-    let compiled_graph = if args.compile_effects || args.validate_pipelines {
+    let should_compile_effects = args.compile_effects || args.validate_pipelines || !args.dry_run;
+    let compiled_graph = if should_compile_effects {
         let compiler = DxcCompiler::new(args.dxc.clone())
             .with_include_dirs(collect_include_dirs(library.effects_dir())?);
         let compiled = compiler.compile_graph(&graph)?;
@@ -328,7 +329,14 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     } else {
         run_presenter(
             GStreamerPipeWireCapture::new(gst),
-            PresenterOptions::new("Magpie Linux", graph.final_size).with_filter(presenter_filter),
+            if let Some(compiled_graph) = compiled_graph {
+                PresenterOptions::new("Magpie Linux", graph.final_size)
+                    .with_filter(presenter_filter)
+                    .with_effect_graph(compiled_graph)
+            } else {
+                PresenterOptions::new("Magpie Linux", graph.final_size)
+                    .with_filter(presenter_filter)
+            },
             input_tx,
         )?;
     }

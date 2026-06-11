@@ -986,6 +986,7 @@ pub struct PresenterOptions {
     pub width: u32,
     pub height: u32,
     pub filter: PresenterFilter,
+    pub effect_graph: Option<CompiledEffectGraph>,
 }
 
 impl PresenterOptions {
@@ -995,11 +996,17 @@ impl PresenterOptions {
             width: size.width.max(1),
             height: size.height.max(1),
             filter: PresenterFilter::Linear,
+            effect_graph: None,
         }
     }
 
     pub fn with_filter(mut self, filter: PresenterFilter) -> Self {
         self.filter = filter;
+        self
+    }
+
+    pub fn with_effect_graph(mut self, graph: CompiledEffectGraph) -> Self {
+        self.effect_graph = Some(graph);
         self
     }
 }
@@ -1845,6 +1852,7 @@ struct WgpuCpuPresenter {
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     filter_buffer: wgpu::Buffer,
+    effect_executor: Option<EffectGraphExecutor>,
     uploaded: Option<UploadedFrame>,
 }
 
@@ -1863,7 +1871,15 @@ impl WgpuCpuPresenter {
                 .map_err(|err| RenderError::Window(err.to_string()))?,
         );
 
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let use_effect_graph = options.effect_graph.is_some();
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: if use_effect_graph {
+                wgpu::Backends::VULKAN
+            } else {
+                wgpu::Backends::all()
+            },
+            ..Default::default()
+        });
         let surface = instance
             .create_surface(window.clone())
             .map_err(|err| RenderError::Surface(err.to_string()))?;
@@ -1873,9 +1889,22 @@ impl WgpuCpuPresenter {
             compatible_surface: Some(&surface),
         }))
         .map_err(|err| RenderError::Adapter(err.to_string()))?;
+        if use_effect_graph
+            && !adapter
+                .features()
+                .contains(wgpu::Features::SPIRV_SHADER_PASSTHROUGH)
+        {
+            return Err(RenderError::Adapter(
+                "selected presenter adapter does not support SPIRV_SHADER_PASSTHROUGH".to_string(),
+            ));
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("magpie-presenter-device"),
-            required_features: wgpu::Features::empty(),
+            required_features: if use_effect_graph {
+                wgpu::Features::SPIRV_SHADER_PASSTHROUGH
+            } else {
+                wgpu::Features::empty()
+            },
             required_limits: wgpu::Limits::default(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
@@ -1902,7 +1931,9 @@ impl WgpuCpuPresenter {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        sample_type: wgpu::TextureSampleType::Float {
+                            filterable: !use_effect_graph,
+                        },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -1911,7 +1942,11 @@ impl WgpuCpuPresenter {
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    ty: wgpu::BindingType::Sampler(if use_effect_graph {
+                        wgpu::SamplerBindingType::NonFiltering
+                    } else {
+                        wgpu::SamplerBindingType::Filtering
+                    }),
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
@@ -1965,12 +2000,24 @@ impl WgpuCpuPresenter {
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: if use_effect_graph {
+                wgpu::FilterMode::Nearest
+            } else {
+                wgpu::FilterMode::Linear
+            },
+            min_filter: if use_effect_graph {
+                wgpu::FilterMode::Nearest
+            } else {
+                wgpu::FilterMode::Linear
+            },
             mipmap_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
-        let filter_uniform = filter_uniform_bytes(options.filter);
+        let filter_uniform = filter_uniform_bytes(if use_effect_graph {
+            PresenterFilter::Nearest
+        } else {
+            options.filter
+        });
         let filter_buffer = {
             use wgpu::util::DeviceExt;
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1979,6 +2026,11 @@ impl WgpuCpuPresenter {
                 usage: wgpu::BufferUsages::UNIFORM,
             })
         };
+        let effect_executor = options
+            .effect_graph
+            .clone()
+            .map(|graph| EffectGraphExecutor::new(&device, graph))
+            .transpose()?;
 
         Ok(Self {
             window,
@@ -1990,6 +2042,7 @@ impl WgpuCpuPresenter {
             bind_group_layout,
             sampler,
             filter_buffer,
+            effect_executor,
             uploaded: None,
         })
     }
@@ -2025,6 +2078,28 @@ impl WgpuCpuPresenter {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("magpie-presenter-encoder"),
             });
+        let source_bind_group = if let Some(uploaded) = &self.uploaded {
+            let source_view = if let Some(effect_executor) = &mut self.effect_executor {
+                let output = effect_executor.dispatch(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &uploaded.view,
+                )?;
+                output.view
+            } else {
+                &uploaded.view
+            };
+            Some(create_blit_bind_group(
+                &self.device,
+                &self.bind_group_layout,
+                &self.sampler,
+                &self.filter_buffer,
+                source_view,
+            ))
+        } else {
+            None
+        };
 
         {
             let color_attachments = [Some(wgpu::RenderPassColorAttachment {
@@ -2043,9 +2118,9 @@ impl WgpuCpuPresenter {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            if let Some(uploaded) = &self.uploaded {
+            if let Some(bind_group) = &source_bind_group {
                 pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &uploaded.bind_group, &[]);
+                pass.set_bind_group(0, bind_group, &[]);
                 pass.draw(0..3, 0..1);
             }
         }
@@ -2084,30 +2159,12 @@ impl WgpuCpuPresenter {
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("magpie-cpu-frame-bind-group"),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.filter_buffer.as_entire_binding(),
-                    },
-                ],
-            });
             self.uploaded = Some(UploadedFrame {
                 width: frame.width,
                 height: frame.height,
                 format,
                 texture,
-                bind_group,
+                view,
             });
         }
 
@@ -2140,7 +2197,34 @@ struct UploadedFrame {
     height: u32,
     format: wgpu::TextureFormat,
     texture: wgpu::Texture,
-    bind_group: wgpu::BindGroup,
+    view: wgpu::TextureView,
+}
+
+fn create_blit_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    filter_buffer: &wgpu::Buffer,
+    source_view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("magpie-blit-bind-group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(source_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: filter_buffer.as_entire_binding(),
+            },
+        ],
+    })
 }
 
 fn validate_cpu_frame(frame: &CpuFrame) -> Result<(), RenderError> {
