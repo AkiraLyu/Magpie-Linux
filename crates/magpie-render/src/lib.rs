@@ -667,10 +667,21 @@ pub fn create_compute_pipelines(
     graph: &CompiledEffectGraph,
 ) -> Result<CompiledEffectPipelines, RenderError> {
     let mut nodes = Vec::with_capacity(graph.nodes.len());
-    for node in &graph.nodes {
+    for (idx, node) in graph.nodes.iter().enumerate() {
         let mut passes = Vec::with_capacity(node.passes.len());
+        let input_format = if idx == 0 {
+            wgpu::TextureFormat::Rgba8Unorm
+        } else {
+            let previous = graph.nodes[idx - 1].textures.get(1).ok_or_else(|| {
+                RenderError::Source(format!(
+                    "{} has no OUTPUT texture for next node input",
+                    graph.nodes[idx - 1].option.name
+                ))
+            })?;
+            wgpu_storage_texture_format(previous.format)
+        };
         for pass in &node.passes {
-            passes.push(create_compute_pipeline(device, node, pass)?);
+            passes.push(create_compute_pipeline(device, node, pass, input_format)?);
         }
         nodes.push(EffectPipelineNode {
             option: node.option.clone(),
@@ -721,6 +732,7 @@ fn create_compute_pipeline(
     device: &wgpu::Device,
     node: &CompiledEffectNode,
     pass: &CompiledEffectPass,
+    input_format: wgpu::TextureFormat,
 ) -> Result<EffectComputePipeline, RenderError> {
     if !device
         .features()
@@ -735,7 +747,7 @@ fn create_compute_pipeline(
         "magpie-effect-{}-pass-{}",
         pass.effect_name, pass.pass_index
     );
-    let entries = pass_bind_group_layout_entries(node, pass)?;
+    let entries = pass_bind_group_layout_entries(node, pass, input_format)?;
     let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some(&format!("{label}-bind-group-layout")),
         entries: &entries,
@@ -781,6 +793,7 @@ fn create_compute_pipeline(
 fn pass_bind_group_layout_entries(
     node: &CompiledEffectNode,
     pass: &CompiledEffectPass,
+    input_format: wgpu::TextureFormat,
 ) -> Result<Vec<wgpu::BindGroupLayoutEntry>, RenderError> {
     let mut entries = vec![
         uniform_binding(HLSL_CBUFFER_BINDING_BASE),
@@ -795,7 +808,7 @@ fn pass_bind_group_layout_entries(
             ))
         })?;
         let format = if texture_idx == 0 {
-            wgpu_texture_format(texture.format)
+            input_format
         } else {
             wgpu_storage_texture_format(texture.format)
         };
@@ -1491,6 +1504,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn uses_previous_output_format_for_next_node_input_layout() {
+        let node = test_compiled_node(HashMap::new());
+
+        assert_eq!(
+            input_texture_sample_type(&node, &node.passes[0], wgpu::TextureFormat::Rgba8Unorm),
+            wgpu::TextureSampleType::Float { filterable: true }
+        );
+        assert_eq!(
+            input_texture_sample_type(&node, &node.passes[0], wgpu::TextureFormat::Rgba32Float),
+            wgpu::TextureSampleType::Float { filterable: false }
+        );
+    }
+
     fn test_compiled_node(parameters: HashMap<String, f32>) -> CompiledEffectNode {
         let mut option = EffectOption::new("Test");
         option.parameters = parameters;
@@ -1578,6 +1605,22 @@ mod tests {
 
     fn read_f32(bytes: &[u8], word: usize) -> f32 {
         f32::from_ne_bytes(bytes[word * 4..word * 4 + 4].try_into().unwrap())
+    }
+
+    fn input_texture_sample_type(
+        node: &CompiledEffectNode,
+        pass: &CompiledEffectPass,
+        input_format: wgpu::TextureFormat,
+    ) -> wgpu::TextureSampleType {
+        let entries = pass_bind_group_layout_entries(node, pass, input_format).unwrap();
+        let entry = entries
+            .iter()
+            .find(|entry| entry.binding == HLSL_TEXTURE_BINDING_BASE)
+            .expect("input texture binding should exist");
+        match entry.ty {
+            wgpu::BindingType::Texture { sample_type, .. } => sample_type,
+            _ => panic!("input binding should be a texture"),
+        }
     }
 }
 
