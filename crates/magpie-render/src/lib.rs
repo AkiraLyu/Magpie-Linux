@@ -47,6 +47,8 @@ pub enum RenderError {
     Device(String),
     #[error("failed to create effect compute pipeline: {0}")]
     Pipeline(String),
+    #[error("failed to parse DDS texture: {0}")]
+    Dds(String),
     #[error("invalid effect parameter: {0}")]
     Parameter(String),
     #[error("presenter frame source failed: {0}")]
@@ -267,6 +269,150 @@ pub fn wgpu_storage_texture_format(format: EffectTextureFormat) -> wgpu::Texture
 
 pub fn shader_source_from_spirv(bytes: &[u8]) -> wgpu::ShaderSource<'_> {
     wgpu::util::make_spirv(bytes)
+}
+
+#[derive(Debug, Clone)]
+pub struct DdsImage {
+    pub width: u32,
+    pub height: u32,
+    pub format: wgpu::TextureFormat,
+    pub bytes_per_row: u32,
+    pub data: Vec<u8>,
+}
+
+pub fn load_dds(path: &Path) -> Result<DdsImage, RenderError> {
+    let bytes = fs::read(path)
+        .map_err(|err| RenderError::Dds(format!("failed to read {}: {err}", path.display())))?;
+    parse_dds(&bytes)
+}
+
+pub fn parse_dds(bytes: &[u8]) -> Result<DdsImage, RenderError> {
+    const DDS_HEADER_LEN: usize = 128;
+    const DDPF_ALPHAPIXELS: u32 = 0x1;
+    const DDPF_FOURCC: u32 = 0x4;
+    const DDPF_RGB: u32 = 0x40;
+    const DDPF_LUMINANCE: u32 = 0x2_0000;
+
+    if bytes.len() < DDS_HEADER_LEN {
+        return Err(RenderError::Dds(
+            "file is smaller than a DDS header".to_string(),
+        ));
+    }
+    if &bytes[0..4] != b"DDS " {
+        return Err(RenderError::Dds("missing DDS magic".to_string()));
+    }
+    if read_le_u32(bytes, 4)? != 124 {
+        return Err(RenderError::Dds("unsupported DDS header size".to_string()));
+    }
+    if read_le_u32(bytes, 76)? != 32 {
+        return Err(RenderError::Dds(
+            "unsupported DDS pixel format size".to_string(),
+        ));
+    }
+
+    let height = read_le_u32(bytes, 12)?;
+    let width = read_le_u32(bytes, 16)?;
+    let pixel_flags = read_le_u32(bytes, 80)?;
+    let fourcc = read_le_u32(bytes, 84)?;
+    let rgb_bits = read_le_u32(bytes, 88)?;
+    let r_mask = read_le_u32(bytes, 92)?;
+    let g_mask = read_le_u32(bytes, 96)?;
+    let b_mask = read_le_u32(bytes, 100)?;
+    let a_mask = read_le_u32(bytes, 104)?;
+
+    if width == 0 || height == 0 {
+        return Err(RenderError::Dds(
+            "DDS dimensions must be non-zero".to_string(),
+        ));
+    }
+
+    let (format, bytes_per_texel) = if pixel_flags & DDPF_FOURCC != 0 {
+        match fourcc {
+            111 => (wgpu::TextureFormat::R16Float, 2),
+            112 => (wgpu::TextureFormat::Rg16Float, 4),
+            113 => (wgpu::TextureFormat::Rgba16Float, 8),
+            114 => (wgpu::TextureFormat::R32Float, 4),
+            115 => (wgpu::TextureFormat::Rg32Float, 8),
+            116 => (wgpu::TextureFormat::Rgba32Float, 16),
+            value => {
+                return Err(RenderError::Dds(format!(
+                    "unsupported DDS FourCC {}",
+                    format_fourcc(value)
+                )));
+            }
+        }
+    } else if pixel_flags & DDPF_LUMINANCE != 0
+        && rgb_bits == 8
+        && r_mask == 0xff
+        && g_mask == 0
+        && b_mask == 0
+        && a_mask == 0
+    {
+        (wgpu::TextureFormat::R8Unorm, 1)
+    } else if pixel_flags & DDPF_RGB != 0
+        && pixel_flags & DDPF_ALPHAPIXELS != 0
+        && rgb_bits == 32
+        && r_mask == 0x0000_00ff
+        && g_mask == 0x0000_ff00
+        && b_mask == 0x00ff_0000
+        && a_mask == 0xff00_0000
+    {
+        (wgpu::TextureFormat::Rgba8Unorm, 4)
+    } else if pixel_flags & DDPF_RGB != 0
+        && pixel_flags & DDPF_ALPHAPIXELS != 0
+        && rgb_bits == 32
+        && r_mask == 0x00ff_0000
+        && g_mask == 0x0000_ff00
+        && b_mask == 0x0000_00ff
+        && a_mask == 0xff00_0000
+    {
+        (wgpu::TextureFormat::Bgra8Unorm, 4)
+    } else {
+        return Err(RenderError::Dds(format!(
+            "unsupported DDS pixel format flags={pixel_flags:#x} bits={rgb_bits} masks=({r_mask:#x},{g_mask:#x},{b_mask:#x},{a_mask:#x})"
+        )));
+    };
+
+    let bytes_per_row = width
+        .checked_mul(bytes_per_texel)
+        .ok_or_else(|| RenderError::Dds("DDS row pitch overflow".to_string()))?;
+    let data_len = bytes_per_row
+        .checked_mul(height)
+        .ok_or_else(|| RenderError::Dds("DDS data size overflow".to_string()))?
+        as usize;
+    let data = bytes
+        .get(DDS_HEADER_LEN..DDS_HEADER_LEN + data_len)
+        .ok_or_else(|| RenderError::Dds("DDS file is truncated".to_string()))?
+        .to_vec();
+
+    Ok(DdsImage {
+        width,
+        height,
+        format,
+        bytes_per_row,
+        data,
+    })
+}
+
+fn read_le_u32(bytes: &[u8], offset: usize) -> Result<u32, RenderError> {
+    let word = bytes
+        .get(offset..offset + 4)
+        .ok_or_else(|| RenderError::Dds(format!("missing u32 at DDS offset {offset}")))?;
+    Ok(u32::from_le_bytes(
+        word.try_into().expect("slice length is checked"),
+    ))
+}
+
+fn format_fourcc(value: u32) -> String {
+    let chars = value.to_le_bytes();
+    if chars
+        .iter()
+        .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+    {
+        format!("'{}'", String::from_utf8_lossy(&chars))
+    } else {
+        value.to_string()
+    }
 }
 
 pub fn pack_effect_constants(node: &CompiledEffectNode) -> Result<Vec<u8>, RenderError> {
@@ -1408,7 +1554,7 @@ fn dxc_compat_source(source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::{collections::HashMap, path::PathBuf};
 
     #[test]
     fn rewrites_jinc_vector_ternary_for_dxc() {
@@ -1541,6 +1687,53 @@ mod tests {
         );
     }
 
+    #[test]
+    fn loads_source_dds_textures_used_by_effects() {
+        let effects_dir = effects_dir();
+
+        assert_dds(
+            effects_dir.join("SMAA/AreaTex.dds"),
+            160,
+            560,
+            wgpu::TextureFormat::Rgba8Unorm,
+            640,
+            358_400,
+        );
+        assert_dds(
+            effects_dir.join("SMAA/SearchTex.dds"),
+            64,
+            16,
+            wgpu::TextureFormat::R8Unorm,
+            64,
+            1_024,
+        );
+        assert_dds(
+            effects_dir.join("NIS/Coef_Scale.dds"),
+            2,
+            64,
+            wgpu::TextureFormat::Rgba16Float,
+            16,
+            1_024,
+        );
+        assert_dds(
+            effects_dir.join("RAVU/ravu_lut2_f16.dds"),
+            2,
+            648,
+            wgpu::TextureFormat::Rgba16Float,
+            16,
+            10_368,
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_dds_sources() {
+        let err = parse_dds(b"too short").expect_err("short DDS should be rejected");
+        assert!(matches!(err, RenderError::Dds(_)));
+
+        let err = parse_dds(&[0; 128]).expect_err("bad DDS magic should be rejected");
+        assert!(matches!(err, RenderError::Dds(_)));
+    }
+
     fn test_compiled_node(parameters: HashMap<String, f32>) -> CompiledEffectNode {
         let mut option = EffectOption::new("Test");
         option.parameters = parameters;
@@ -1616,6 +1809,26 @@ mod tests {
                 },
             ],
         }
+    }
+
+    fn effects_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Magpie/src/Effects")
+    }
+
+    fn assert_dds(
+        path: PathBuf,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        bytes_per_row: u32,
+        data_len: usize,
+    ) {
+        let image = load_dds(&path).unwrap_or_else(|err| panic!("failed to load {path:?}: {err}"));
+        assert_eq!(image.width, width);
+        assert_eq!(image.height, height);
+        assert_eq!(image.format, format);
+        assert_eq!(image.bytes_per_row, bytes_per_row);
+        assert_eq!(image.data.len(), data_len);
     }
 
     fn read_u32(bytes: &[u8], word: usize) -> u32 {
