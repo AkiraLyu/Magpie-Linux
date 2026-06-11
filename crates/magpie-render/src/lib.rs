@@ -16,6 +16,11 @@ pub const HLSL_TEXTURE_BINDING_BASE: u32 = 64;
 pub const HLSL_SAMPLER_BINDING_BASE: u32 = 128;
 pub const HLSL_UAV_BINDING_BASE: u32 = 192;
 
+pub fn effect_device_features() -> wgpu::Features {
+    wgpu::Features::SPIRV_SHADER_PASSTHROUGH
+        | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RenderError {
     #[error(transparent)]
@@ -710,17 +715,14 @@ pub fn request_headless_device() -> Result<(wgpu::Device, wgpu::Queue), RenderEr
             "no Vulkan adapter available for SPIRV_SHADER_PASSTHROUGH validation: {err}"
         ))
     })?;
-    if !adapter
-        .features()
-        .contains(wgpu::Features::SPIRV_SHADER_PASSTHROUGH)
-    {
+    if !adapter.features().contains(effect_device_features()) {
         return Err(RenderError::Adapter(
-            "selected adapter does not support SPIRV_SHADER_PASSTHROUGH".to_string(),
+            "selected adapter does not support required MagpieFX Vulkan features".to_string(),
         ));
     }
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("magpie-headless-effect-device"),
-        required_features: wgpu::Features::SPIRV_SHADER_PASSTHROUGH,
+        required_features: effect_device_features(),
         required_limits: wgpu::Limits::default(),
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
@@ -882,7 +884,7 @@ fn storage_texture_binding(
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::StorageTexture {
-            access: wgpu::StorageTextureAccess::WriteOnly,
+            access: wgpu::StorageTextureAccess::ReadWrite,
             format,
             view_dimension: wgpu::TextureViewDimension::D2,
         },
@@ -1505,6 +1507,27 @@ mod tests {
     }
 
     #[test]
+    fn effect_runtime_features_cover_passthrough_and_readwrite_storage() {
+        let features = effect_device_features();
+
+        assert!(features.contains(wgpu::Features::SPIRV_SHADER_PASSTHROUGH));
+        assert!(features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES));
+    }
+
+    #[test]
+    fn storage_texture_layout_matches_rwtexture2d_access() {
+        let entry = storage_texture_binding(192, wgpu::TextureFormat::Rgba32Float);
+
+        match entry.ty {
+            wgpu::BindingType::StorageTexture { access, format, .. } => {
+                assert_eq!(access, wgpu::StorageTextureAccess::ReadWrite);
+                assert_eq!(format, wgpu::TextureFormat::Rgba32Float);
+            }
+            _ => panic!("storage binding should be a storage texture"),
+        }
+    }
+
+    #[test]
     fn uses_previous_output_format_for_next_node_input_layout() {
         let node = test_compiled_node(HashMap::new());
 
@@ -1932,19 +1955,16 @@ impl WgpuCpuPresenter {
             compatible_surface: Some(&surface),
         }))
         .map_err(|err| RenderError::Adapter(err.to_string()))?;
-        if use_effect_graph
-            && !adapter
-                .features()
-                .contains(wgpu::Features::SPIRV_SHADER_PASSTHROUGH)
-        {
+        if use_effect_graph && !adapter.features().contains(effect_device_features()) {
             return Err(RenderError::Adapter(
-                "selected presenter adapter does not support SPIRV_SHADER_PASSTHROUGH".to_string(),
+                "selected presenter adapter does not support required MagpieFX Vulkan features"
+                    .to_string(),
             ));
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("magpie-presenter-device"),
             required_features: if use_effect_graph {
-                wgpu::Features::SPIRV_SHADER_PASSTHROUGH
+                effect_device_features()
             } else {
                 wgpu::Features::empty()
             },
