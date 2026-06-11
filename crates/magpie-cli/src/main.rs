@@ -100,6 +100,9 @@ struct ScaleArgs {
     /// Timeout for --capture-smoke-frames.
     #[arg(long, default_value_t = 3000)]
     capture_timeout_ms: u64,
+    /// Print capture frame statistics while the presenter is running; 0 disables stats.
+    #[arg(long, default_value_t = 0)]
+    stats_interval_ms: u64,
 }
 
 #[derive(Debug, Args)]
@@ -194,6 +197,9 @@ async fn scale(args: ScaleArgs) -> Result<()> {
             "  crop: left={} top={} width={} height={}",
             crop[0], crop[1], crop[2], crop[3]
         );
+    }
+    if args.stats_interval_ms > 0 {
+        println!("  stats interval: {}ms", args.stats_interval_ms);
     }
 
     if args.dry_run {
@@ -318,6 +324,7 @@ async fn scale(args: ScaleArgs) -> Result<()> {
             PresenterOptions::new("Magpie Linux", graph.final_size).with_filter(presenter_filter)
         },
         input_tx,
+        stats_interval(args.stats_interval_ms),
     )?;
     Ok(())
 }
@@ -428,6 +435,10 @@ fn capture_source_region(
         stream_size.unwrap_or((fallback.width, fallback.height)),
         (0, 0),
     )
+}
+
+fn stats_interval(stats_interval_ms: u64) -> Option<Duration> {
+    (stats_interval_ms > 0).then(|| Duration::from_millis(stats_interval_ms))
 }
 
 fn effects(args: EffectsArgs) -> Result<()> {
@@ -771,20 +782,76 @@ fn wait_for_captured_frame(
     bail!("captured no frames before timeout");
 }
 
+#[derive(Debug)]
+struct CaptureStats {
+    interval: Option<Duration>,
+    started: Instant,
+    last_emit: Instant,
+    frames: u64,
+    last_emit_frames: u64,
+}
+
+impl CaptureStats {
+    fn new(interval: Option<Duration>) -> Self {
+        let now = Instant::now();
+        Self {
+            interval,
+            started: now,
+            last_emit: now,
+            frames: 0,
+            last_emit_frames: 0,
+        }
+    }
+
+    fn record(&mut self, frame: &CapturedFrame) {
+        self.frames += 1;
+        let Some(interval) = self.interval else {
+            return;
+        };
+        let now = Instant::now();
+        let since_emit = now.saturating_duration_since(self.last_emit);
+        if since_emit < interval {
+            return;
+        }
+        let recent_frames = self.frames.saturating_sub(self.last_emit_frames);
+        let recent_fps = recent_frames as f64 / since_emit.as_secs_f64().max(f64::EPSILON);
+        let total_elapsed = now
+            .saturating_duration_since(self.started)
+            .as_secs_f64()
+            .max(f64::EPSILON);
+        let avg_fps = self.frames as f64 / total_elapsed;
+        eprintln!(
+            "stats: frames={} fps={:.1} avg={:.1} last={}",
+            self.frames,
+            recent_fps,
+            avg_fps,
+            format_frame(frame)
+        );
+        self.last_emit = now;
+        self.last_emit_frames = self.frames;
+    }
+}
+
 fn run_presenter(
     mut capture: GStreamerPipeWireCapture,
     mut first_frame: Option<CapturedFrame>,
     options: PresenterOptions,
     input_tx: Option<mpsc::UnboundedSender<PresenterInputEvent>>,
+    stats_interval: Option<Duration>,
 ) -> Result<()> {
+    let mut stats = CaptureStats::new(stats_interval);
     run_cpu_frame_presenter_with_input(
         options,
         move || {
             if let Some(frame) = first_frame.take() {
+                stats.record(&frame);
                 return captured_frame_to_cpu(frame).map(Some);
             }
             match capture.next_frame() {
-                Ok(Some(frame)) => captured_frame_to_cpu(frame).map(Some),
+                Ok(Some(frame)) => {
+                    stats.record(&frame);
+                    captured_frame_to_cpu(frame).map(Some)
+                }
                 Ok(None) => {
                     thread::sleep(Duration::from_millis(4));
                     Ok(None)
@@ -1074,5 +1141,11 @@ mod tests {
     fn validates_crop_against_known_stream_size() {
         assert!(validate_capture_region(Some((800, 600)), Some([10, 10, 100, 100])).is_ok());
         assert!(validate_capture_region(Some((800, 600)), Some([700, 500, 200, 200])).is_err());
+    }
+
+    #[test]
+    fn stats_interval_zero_disables_reporting() {
+        assert_eq!(stats_interval(0), None);
+        assert_eq!(stats_interval(250), Some(Duration::from_millis(250)));
     }
 }
