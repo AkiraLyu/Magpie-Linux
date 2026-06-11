@@ -72,6 +72,12 @@ struct ScaleArgs {
     /// Override the effects directory.
     #[arg(long)]
     effects_dir: Option<PathBuf>,
+    /// Compile the selected MagpieFX graph to SPIR-V before starting capture.
+    #[arg(long)]
+    compile_effects: bool,
+    /// Path to the dxc executable for --compile-effects.
+    #[arg(long, default_value = "dxc")]
+    dxc: PathBuf,
     /// Do not attempt portal/GStreamer startup.
     #[arg(long)]
     dry_run: bool,
@@ -204,6 +210,24 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     }
     let presenter_filter = presenter_filter_for_graph(&graph);
     println!("  presenter filter: {presenter_filter:?}");
+
+    if args.compile_effects {
+        let compiler = DxcCompiler::new(args.dxc.clone())
+            .with_include_dirs(collect_include_dirs(library.effects_dir())?);
+        let compiled = compiler.compile_graph(&graph)?;
+        let spirv_bytes = compiled
+            .nodes
+            .iter()
+            .flat_map(|node| node.passes.iter())
+            .map(|pass| pass.spirv.len())
+            .sum::<usize>();
+        println!(
+            "  compiled graph: {} nodes, {} passes, {} bytes SPIR-V",
+            compiled.nodes.len(),
+            compiled.pass_count(),
+            spirv_bytes
+        );
+    }
 
     if args.dry_run {
         return Ok(());
