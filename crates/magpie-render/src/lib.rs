@@ -1,7 +1,7 @@
 use magpie_core::{
     EffectDesc, EffectError, EffectGraphSize, EffectLibrary, EffectOption, EffectPassDesc,
-    EffectPassStyle, EffectSamplerDesc, EffectTextureFormat, ScalingType, calc_output_size,
-    calc_texture_sizes,
+    EffectPassStyle, EffectSamplerDesc, EffectSamplerFilterType, EffectTextureFormat, ScalingType,
+    calc_output_size, calc_texture_sizes,
 };
 use std::{
     fs, io,
@@ -39,6 +39,8 @@ pub enum RenderError {
     Adapter(String),
     #[error("failed to create wgpu device: {0}")]
     Device(String),
+    #[error("failed to create effect compute pipeline: {0}")]
+    Pipeline(String),
     #[error("presenter frame source failed: {0}")]
     FrameSource(String),
     #[error("presenter input sink failed: {0}")]
@@ -200,8 +202,289 @@ pub fn preferred_texture_format() -> wgpu::TextureFormat {
     wgpu::TextureFormat::Bgra8UnormSrgb
 }
 
+pub fn wgpu_texture_format(format: EffectTextureFormat) -> wgpu::TextureFormat {
+    match format {
+        EffectTextureFormat::R32G32B32A32Float => wgpu::TextureFormat::Rgba32Float,
+        EffectTextureFormat::R16G16B16A16Float => wgpu::TextureFormat::Rgba16Float,
+        EffectTextureFormat::R16G16B16A16Unorm => wgpu::TextureFormat::Rgba16Unorm,
+        EffectTextureFormat::R16G16B16A16Snorm => wgpu::TextureFormat::Rgba16Snorm,
+        EffectTextureFormat::R32G32Float => wgpu::TextureFormat::Rg32Float,
+        EffectTextureFormat::R10G10B10A2Unorm => wgpu::TextureFormat::Rgb10a2Unorm,
+        EffectTextureFormat::R11G11B10Float => wgpu::TextureFormat::Rg11b10Ufloat,
+        EffectTextureFormat::R8G8B8A8Unorm | EffectTextureFormat::Unknown => {
+            wgpu::TextureFormat::Rgba8Unorm
+        }
+        EffectTextureFormat::R8G8B8A8Snorm => wgpu::TextureFormat::Rgba8Snorm,
+        EffectTextureFormat::R16G16Float => wgpu::TextureFormat::Rg16Float,
+        EffectTextureFormat::R16G16Unorm => wgpu::TextureFormat::Rg16Unorm,
+        EffectTextureFormat::R16G16Snorm => wgpu::TextureFormat::Rg16Snorm,
+        EffectTextureFormat::R32Float => wgpu::TextureFormat::R32Float,
+        EffectTextureFormat::R8G8Unorm => wgpu::TextureFormat::Rg8Unorm,
+        EffectTextureFormat::R8G8Snorm => wgpu::TextureFormat::Rg8Snorm,
+        EffectTextureFormat::R16Float => wgpu::TextureFormat::R16Float,
+        EffectTextureFormat::R16Unorm => wgpu::TextureFormat::R16Unorm,
+        EffectTextureFormat::R16Snorm => wgpu::TextureFormat::R16Snorm,
+        EffectTextureFormat::R8Unorm => wgpu::TextureFormat::R8Unorm,
+        EffectTextureFormat::R8Snorm => wgpu::TextureFormat::R8Snorm,
+    }
+}
+
 pub fn shader_source_from_spirv(bytes: &[u8]) -> wgpu::ShaderSource<'_> {
     wgpu::util::make_spirv(bytes)
+}
+
+pub struct CompiledEffectPipelines {
+    pub nodes: Vec<EffectPipelineNode>,
+    pub final_size: EffectGraphSize,
+}
+
+impl CompiledEffectPipelines {
+    pub fn pass_count(&self) -> usize {
+        self.nodes.iter().map(|node| node.passes.len()).sum()
+    }
+}
+
+pub struct EffectPipelineNode {
+    pub option: EffectOption,
+    pub passes: Vec<EffectComputePipeline>,
+}
+
+pub struct EffectComputePipeline {
+    pub effect_name: String,
+    pub pass_index: u32,
+    pub bind_group_layout: wgpu::BindGroupLayout,
+    pub pipeline: wgpu::ComputePipeline,
+}
+
+pub fn create_compute_pipelines(
+    device: &wgpu::Device,
+    graph: &CompiledEffectGraph,
+) -> Result<CompiledEffectPipelines, RenderError> {
+    let mut nodes = Vec::with_capacity(graph.nodes.len());
+    for node in &graph.nodes {
+        let mut passes = Vec::with_capacity(node.passes.len());
+        for pass in &node.passes {
+            passes.push(create_compute_pipeline(device, node, pass)?);
+        }
+        nodes.push(EffectPipelineNode {
+            option: node.option.clone(),
+            passes,
+        });
+    }
+
+    Ok(CompiledEffectPipelines {
+        nodes,
+        final_size: graph.final_size,
+    })
+}
+
+pub fn request_headless_device() -> Result<(wgpu::Device, wgpu::Queue), RenderError> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        ..Default::default()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+    }))
+    .map_err(|err| {
+        RenderError::Adapter(format!(
+            "no Vulkan adapter available for SPIRV_SHADER_PASSTHROUGH validation: {err}"
+        ))
+    })?;
+    if !adapter
+        .features()
+        .contains(wgpu::Features::SPIRV_SHADER_PASSTHROUGH)
+    {
+        return Err(RenderError::Adapter(
+            "selected adapter does not support SPIRV_SHADER_PASSTHROUGH".to_string(),
+        ));
+    }
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("magpie-headless-effect-device"),
+        required_features: wgpu::Features::SPIRV_SHADER_PASSTHROUGH,
+        required_limits: wgpu::Limits::default(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
+    .map_err(|err| RenderError::Device(err.to_string()))
+}
+
+fn create_compute_pipeline(
+    device: &wgpu::Device,
+    node: &CompiledEffectNode,
+    pass: &CompiledEffectPass,
+) -> Result<EffectComputePipeline, RenderError> {
+    if !device
+        .features()
+        .contains(wgpu::Features::SPIRV_SHADER_PASSTHROUGH)
+    {
+        return Err(RenderError::Device(
+            "SPIRV_SHADER_PASSTHROUGH is required for DXC-compiled MagpieFX pipelines".to_string(),
+        ));
+    }
+
+    let label = format!(
+        "magpie-effect-{}-pass-{}",
+        pass.effect_name, pass.pass_index
+    );
+    let entries = pass_bind_group_layout_entries(node, pass)?;
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(&format!("{label}-bind-group-layout")),
+        entries: &entries,
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(&format!("{label}-pipeline-layout")),
+        bind_group_layouts: &[&bind_group_layout],
+        push_constant_ranges: &[],
+    });
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let shader = unsafe {
+        device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough::SpirV(
+            wgpu::ShaderModuleDescriptorSpirV {
+                label: Some(&format!("{label}-shader")),
+                source: wgpu::util::make_spirv_raw(&pass.spirv),
+            },
+        ))
+    };
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(&label),
+        layout: Some(&pipeline_layout),
+        module: &shader,
+        entry_point: Some("__M"),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        cache: None,
+    });
+    if let Some(err) = pollster::block_on(device.pop_error_scope()) {
+        return Err(RenderError::Pipeline(format!(
+            "{} pass {}: {err}",
+            pass.effect_name, pass.pass_index
+        )));
+    }
+
+    Ok(EffectComputePipeline {
+        effect_name: pass.effect_name.clone(),
+        pass_index: pass.pass_index,
+        bind_group_layout,
+        pipeline,
+    })
+}
+
+fn pass_bind_group_layout_entries(
+    node: &CompiledEffectNode,
+    pass: &CompiledEffectPass,
+) -> Result<Vec<wgpu::BindGroupLayoutEntry>, RenderError> {
+    let mut entries = vec![
+        uniform_binding(HLSL_CBUFFER_BINDING_BASE),
+        uniform_binding(HLSL_CBUFFER_BINDING_BASE + 1),
+    ];
+
+    for (slot, texture_idx) in pass.inputs.iter().copied().enumerate() {
+        let texture = node.textures.get(texture_idx).ok_or_else(|| {
+            RenderError::Source(format!(
+                "{} pass {} references missing input texture index {}",
+                pass.effect_name, pass.pass_index, texture_idx
+            ))
+        })?;
+        entries.push(texture_binding(
+            HLSL_TEXTURE_BINDING_BASE + slot as u32,
+            texture_sample_type(texture.format),
+        ));
+    }
+
+    for (slot, texture_idx) in pass.outputs.iter().copied().enumerate() {
+        let texture = node.textures.get(texture_idx).ok_or_else(|| {
+            RenderError::Source(format!(
+                "{} pass {} references missing output texture index {}",
+                pass.effect_name, pass.pass_index, texture_idx
+            ))
+        })?;
+        entries.push(storage_texture_binding(
+            HLSL_UAV_BINDING_BASE + slot as u32,
+            wgpu_texture_format(texture.format),
+        ));
+    }
+
+    for (slot, sampler) in node.samplers.iter().enumerate() {
+        entries.push(sampler_binding(
+            HLSL_SAMPLER_BINDING_BASE + slot as u32,
+            match sampler.filter_type {
+                EffectSamplerFilterType::Linear => wgpu::SamplerBindingType::Filtering,
+                EffectSamplerFilterType::Point => wgpu::SamplerBindingType::NonFiltering,
+            },
+        ));
+    }
+
+    entries.sort_by_key(|entry| entry.binding);
+    Ok(entries)
+}
+
+fn uniform_binding(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn texture_binding(
+    binding: u32,
+    sample_type: wgpu::TextureSampleType,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn storage_texture_binding(
+    binding: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    }
+}
+
+fn sampler_binding(
+    binding: u32,
+    sampler_type: wgpu::SamplerBindingType,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Sampler(sampler_type),
+        count: None,
+    }
+}
+
+fn texture_sample_type(format: EffectTextureFormat) -> wgpu::TextureSampleType {
+    match format {
+        EffectTextureFormat::R32G32B32A32Float
+        | EffectTextureFormat::R32G32Float
+        | EffectTextureFormat::R32Float => wgpu::TextureSampleType::Float { filterable: false },
+        _ => wgpu::TextureSampleType::Float { filterable: true },
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

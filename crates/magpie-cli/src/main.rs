@@ -15,7 +15,7 @@ use magpie_portal::{
 use magpie_render::{
     AppendBicubic, CpuFrame, CpuFrameFormat, DxcCompiler, EffectGraph, PresenterButtonState,
     PresenterFilter, PresenterInputEvent, PresenterMouseButton, PresenterOptions,
-    run_cpu_frame_presenter_with_input,
+    create_compute_pipelines, request_headless_device, run_cpu_frame_presenter_with_input,
 };
 use std::{
     collections::HashMap,
@@ -75,6 +75,9 @@ struct ScaleArgs {
     /// Compile the selected MagpieFX graph to SPIR-V before starting capture.
     #[arg(long)]
     compile_effects: bool,
+    /// Create wgpu compute pipelines for the selected graph before starting capture.
+    #[arg(long)]
+    validate_pipelines: bool,
     /// Path to the dxc executable for --compile-effects.
     #[arg(long, default_value = "dxc")]
     dxc: PathBuf,
@@ -211,7 +214,7 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     let presenter_filter = presenter_filter_for_graph(&graph);
     println!("  presenter filter: {presenter_filter:?}");
 
-    if args.compile_effects {
+    let compiled_graph = if args.compile_effects || args.validate_pipelines {
         let compiler = DxcCompiler::new(args.dxc.clone())
             .with_include_dirs(collect_include_dirs(library.effects_dir())?);
         let compiled = compiler.compile_graph(&graph)?;
@@ -226,6 +229,19 @@ async fn scale(args: ScaleArgs) -> Result<()> {
             compiled.nodes.len(),
             compiled.pass_count(),
             spirv_bytes
+        );
+        Some(compiled)
+    } else {
+        None
+    };
+
+    if args.validate_pipelines {
+        let (device, _queue) = request_headless_device()?;
+        let pipelines = create_compute_pipelines(&device, compiled_graph.as_ref().unwrap())?;
+        println!(
+            "  validated pipelines: {} nodes, {} passes",
+            pipelines.nodes.len(),
+            pipelines.pass_count()
         );
     }
 
