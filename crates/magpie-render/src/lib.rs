@@ -569,12 +569,14 @@ impl EffectGraphExecutor {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         input_view: &wgpu::TextureView,
+        input_size: EffectGraphSize,
     ) -> Result<EffectGraphOutput<'a>, RenderError> {
         if self.nodes.is_empty() {
             return Err(RenderError::Pipeline(
                 "cannot dispatch an empty effect graph".to_string(),
             ));
         }
+        validate_effect_input_size(&self.graph, input_size)?;
 
         self.frame_count = self.frame_count.wrapping_add(1);
         queue.write_buffer(
@@ -605,6 +607,22 @@ impl EffectGraphExecutor {
             size: self.graph.final_size,
         })
     }
+}
+
+fn validate_effect_input_size(
+    graph: &CompiledEffectGraph,
+    input_size: EffectGraphSize,
+) -> Result<(), RenderError> {
+    let Some(first) = graph.nodes.first() else {
+        return Ok(());
+    };
+    if first.input_size != input_size {
+        return Err(RenderError::InvalidFrame(format!(
+            "captured frame is {}x{}, but the compiled effect graph expects {}x{}; restart the scaling session to rebuild effects for the new source size",
+            input_size.width, input_size.height, first.input_size.width, first.input_size.height
+        )));
+    }
+    Ok(())
 }
 
 struct EffectRuntimeNode {
@@ -1795,6 +1813,18 @@ mod tests {
     }
 
     #[test]
+    fn rejects_effect_dispatch_when_input_size_changes() {
+        let graph = test_compiled_graph();
+
+        validate_effect_input_size(&graph, EffectGraphSize::new(320, 180))
+            .expect("matching size should pass");
+        let err = validate_effect_input_size(&graph, EffectGraphSize::new(321, 180))
+            .expect_err("changed size should fail");
+
+        assert!(matches!(err, RenderError::InvalidFrame(_)));
+    }
+
+    #[test]
     fn loads_source_dds_textures_used_by_effects() {
         let effects_dir = effects_dir();
 
@@ -1964,6 +1994,13 @@ mod tests {
                     spirv: Vec::new(),
                 },
             ],
+        }
+    }
+
+    fn test_compiled_graph() -> CompiledEffectGraph {
+        CompiledEffectGraph {
+            nodes: vec![test_compiled_node(HashMap::new())],
+            final_size: EffectGraphSize::new(640, 360),
         }
     }
 
@@ -2512,11 +2549,13 @@ impl WgpuCpuPresenter {
             });
         let source_bind_group = if let Some(uploaded) = &self.uploaded {
             let source_view = if let Some(effect_executor) = &mut self.effect_executor {
+                let input_size = EffectGraphSize::new(uploaded.width, uploaded.height);
                 let output = effect_executor.dispatch(
                     &self.device,
                     &self.queue,
                     &mut encoder,
                     &uploaded.view,
+                    input_size,
                 )?;
                 output.view
             } else {
