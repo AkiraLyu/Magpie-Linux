@@ -699,6 +699,7 @@ async fn start_input_forwarder(
         .context("connecting to RemoteDesktop input session")?;
     let mapper = InputMapper {
         source_size,
+        source_origin: (0, 0),
         dest_size: (dest_size.width, dest_size.height),
     };
     let (tx, mut rx) = mpsc::unbounded_channel();

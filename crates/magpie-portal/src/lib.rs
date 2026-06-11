@@ -358,6 +358,7 @@ impl PortalInput for XdgRemoteDesktopInput {
 #[derive(Debug, Clone, Copy)]
 pub struct InputMapper {
     pub source_size: (u32, u32),
+    pub source_origin: (u32, u32),
     pub dest_size: (u32, u32),
 }
 
@@ -373,9 +374,19 @@ impl InputMapper {
         } else {
             point.y / (self.dest_size.1 - 1) as f64 * (self.source_size.1.saturating_sub(1)) as f64
         };
+        let min_x = self.source_origin.0 as f64;
+        let min_y = self.source_origin.1 as f64;
+        let max_x = self
+            .source_origin
+            .0
+            .saturating_add(self.source_size.0.saturating_sub(1)) as f64;
+        let max_y = self
+            .source_origin
+            .1
+            .saturating_add(self.source_size.1.saturating_sub(1)) as f64;
         PointerPosition {
-            x: sx.clamp(0.0, self.source_size.0.saturating_sub(1) as f64),
-            y: sy.clamp(0.0, self.source_size.1.saturating_sub(1) as f64),
+            x: (min_x + sx).clamp(min_x, max_x),
+            y: (min_y + sy).clamp(min_y, max_y),
         }
     }
 }
@@ -642,4 +653,39 @@ where
 fn next_token(prefix: &str) -> String {
     let value = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("magpie_{prefix}_{value}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_destination_points_to_source_extent() {
+        let mapper = InputMapper {
+            source_size: (100, 50),
+            source_origin: (0, 0),
+            dest_size: (200, 100),
+        };
+
+        let origin = mapper.dest_to_source(PointerPosition { x: 0.0, y: 0.0 });
+        let end = mapper.dest_to_source(PointerPosition { x: 199.0, y: 99.0 });
+
+        assert_eq!((origin.x, origin.y), (0.0, 0.0));
+        assert_eq!((end.x, end.y), (99.0, 49.0));
+    }
+
+    #[test]
+    fn applies_source_origin_for_cropped_input() {
+        let mapper = InputMapper {
+            source_size: (100, 50),
+            source_origin: (10, 20),
+            dest_size: (200, 100),
+        };
+
+        let origin = mapper.dest_to_source(PointerPosition { x: -5.0, y: -5.0 });
+        let end = mapper.dest_to_source(PointerPosition { x: 205.0, y: 105.0 });
+
+        assert_eq!((origin.x, origin.y), (10.0, 20.0));
+        assert_eq!((end.x, end.y), (109.0, 69.0));
+    }
 }
