@@ -70,6 +70,7 @@ pub enum AppendBicubic {
 pub struct EffectNode {
     pub option: EffectOption,
     pub desc: EffectDesc,
+    pub resource_dir: Option<PathBuf>,
     pub input_size: EffectGraphSize,
     pub output_size: EffectGraphSize,
     pub appended: bool,
@@ -94,10 +95,15 @@ impl EffectGraph {
 
         for option in options {
             let desc = library.load(&option.name)?;
+            let resource_dir = library
+                .path_for(&option.name)
+                .parent()
+                .map(Path::to_path_buf);
             let output_size = calc_output_size(&desc, option, current_size, target_size)?;
             nodes.push(EffectNode {
                 option: option.clone(),
                 desc,
+                resource_dir,
                 input_size: current_size,
                 output_size,
                 appended: false,
@@ -116,10 +122,12 @@ impl EffectGraph {
             option.parameters.insert("paramB".to_string(), 0.0);
             option.parameters.insert("paramC".to_string(), 0.5);
             let desc = library.load("Bicubic")?;
+            let resource_dir = library.path_for("Bicubic").parent().map(Path::to_path_buf);
             let output_size = calc_output_size(&desc, &option, current_size, target_size)?;
             nodes.push(EffectNode {
                 option,
                 desc,
+                resource_dir,
                 input_size: current_size,
                 output_size,
                 appended: true,
@@ -152,6 +160,7 @@ pub struct CompiledEffectTexture {
     pub size: Option<EffectGraphSize>,
     pub format: EffectTextureFormat,
     pub source: Option<String>,
+    pub source_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -525,12 +534,16 @@ pub struct EffectGraphOutput<'a> {
 }
 
 impl EffectGraphExecutor {
-    pub fn new(device: &wgpu::Device, graph: CompiledEffectGraph) -> Result<Self, RenderError> {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        graph: CompiledEffectGraph,
+    ) -> Result<Self, RenderError> {
         let pipelines = create_compute_pipelines(device, &graph)?;
         let nodes = graph
             .nodes
             .iter()
-            .map(|node| EffectRuntimeNode::new(device, node))
+            .map(|node| EffectRuntimeNode::new(device, queue, node))
             .collect::<Result<Vec<_>, _>>()?;
         let dynamic_buffer = {
             use wgpu::util::DeviceExt;
@@ -605,8 +618,80 @@ struct EffectRuntimeTexture {
     view: wgpu::TextureView,
 }
 
+fn create_source_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    node: &CompiledEffectNode,
+    texture: &CompiledEffectTexture,
+) -> Result<EffectRuntimeTexture, RenderError> {
+    let source_path = texture.source_path.as_ref().ok_or_else(|| {
+        RenderError::Source(format!(
+            "{} source texture `{}` has no resolved path",
+            node.option.name, texture.name
+        ))
+    })?;
+    let image = load_dds(source_path)?;
+    let declared_format = wgpu_texture_format(texture.format);
+    if image.format != declared_format {
+        return Err(RenderError::Dds(format!(
+            "{} source texture `{}` declares {:?}, but {} is {:?}",
+            node.option.name,
+            texture.name,
+            declared_format,
+            source_path.display(),
+            image.format
+        )));
+    }
+
+    let gpu_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(&format!(
+            "magpie-effect-{}-source-{}",
+            node.option.name, texture.name
+        )),
+        size: wgpu::Extent3d {
+            width: image.width,
+            height: image.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: image.format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &gpu_texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &image.data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(image.bytes_per_row),
+            rows_per_image: Some(image.height),
+        },
+        wgpu::Extent3d {
+            width: image.width,
+            height: image.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = gpu_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    Ok(EffectRuntimeTexture {
+        _texture: gpu_texture,
+        view,
+    })
+}
+
 impl EffectRuntimeNode {
-    fn new(device: &wgpu::Device, node: &CompiledEffectNode) -> Result<Self, RenderError> {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        node: &CompiledEffectNode,
+    ) -> Result<Self, RenderError> {
         let constants = pack_effect_constants(node)?;
         let constants = {
             use wgpu::util::DeviceExt;
@@ -624,10 +709,8 @@ impl EffectRuntimeNode {
                 continue;
             }
             if texture.source.is_some() {
-                return Err(RenderError::Source(format!(
-                    "{} source texture `{}` is not loaded yet",
-                    node.option.name, texture.name
-                )));
+                textures.push(Some(create_source_texture(device, queue, node, texture)?));
+                continue;
             }
             let size = texture.size.ok_or_else(|| {
                 RenderError::Source(format!(
@@ -957,6 +1040,8 @@ fn pass_bind_group_layout_entries(
         })?;
         let format = if texture_idx == 0 {
             input_format
+        } else if texture.source.is_some() {
+            wgpu_texture_format(texture.format)
         } else {
             wgpu_storage_texture_format(texture.format)
         };
@@ -1264,6 +1349,20 @@ where
     Ok(())
 }
 
+fn resolve_source_texture_path(node: &EffectNode, source: &str) -> Result<PathBuf, RenderError> {
+    let source_path = PathBuf::from(source);
+    if source_path.is_absolute() {
+        return Ok(source_path);
+    }
+    let resource_dir = node.resource_dir.as_ref().ok_or_else(|| {
+        RenderError::Source(format!(
+            "{} source texture `{source}` has no effect resource directory",
+            node.option.name
+        ))
+    })?;
+    Ok(resource_dir.join(source_path))
+}
+
 #[derive(Debug, Clone)]
 pub struct DxcCompiler {
     executable: PathBuf,
@@ -1315,13 +1414,21 @@ impl DxcCompiler {
                 .textures
                 .iter()
                 .zip(texture_sizes)
-                .map(|(texture, size)| CompiledEffectTexture {
-                    name: texture.name.clone(),
-                    size,
-                    format: texture.format,
-                    source: texture.source.clone(),
+                .map(|(texture, size)| {
+                    let source_path = texture
+                        .source
+                        .as_deref()
+                        .map(|source| resolve_source_texture_path(node, source))
+                        .transpose()?;
+                    Ok(CompiledEffectTexture {
+                        name: texture.name.clone(),
+                        size,
+                        format: texture.format,
+                        source: texture.source.clone(),
+                        source_path,
+                    })
                 })
-                .collect();
+                .collect::<Result<Vec<_>, RenderError>>()?;
             let sources = generate_pass_sources(
                 &node.desc,
                 ShaderGenerationOptions {
@@ -1734,6 +1841,52 @@ mod tests {
         assert!(matches!(err, RenderError::Dds(_)));
     }
 
+    #[test]
+    fn graph_nodes_record_effect_resource_dirs() {
+        let library = EffectLibrary::new(effects_dir());
+        let graph = EffectGraph::build(
+            &library,
+            &[EffectOption::new("SMAA/SMAA_Low")],
+            EffectGraphSize::new(320, 180),
+            EffectGraphSize::new(320, 180),
+            AppendBicubic::Disabled,
+        )
+        .expect("graph should build");
+        let expected = effects_dir().join("SMAA");
+
+        assert_eq!(
+            graph.nodes[0].resource_dir.as_deref(),
+            Some(expected.as_path())
+        );
+    }
+
+    #[test]
+    fn source_texture_inputs_use_declared_sampled_format() {
+        let mut node = test_compiled_node(HashMap::new());
+        node.textures.push(CompiledEffectTexture {
+            name: "SOURCE".to_string(),
+            size: None,
+            format: EffectTextureFormat::R8Unorm,
+            source: Some("SearchTex.dds".to_string()),
+            source_path: Some(effects_dir().join("SMAA/SearchTex.dds")),
+        });
+        let pass = CompiledEffectPass {
+            effect_name: "Test".to_string(),
+            pass_index: 3,
+            inputs: vec![3],
+            outputs: vec![1],
+            num_threads: [8, 8, 1],
+            block_size: [8, 8],
+            style: EffectPassStyle::Compute,
+            spirv: Vec::new(),
+        };
+
+        assert_eq!(
+            input_texture_sample_type(&node, &pass, wgpu::TextureFormat::Rgba8Unorm),
+            wgpu::TextureSampleType::Float { filterable: true }
+        );
+    }
+
     fn test_compiled_node(parameters: HashMap<String, f32>) -> CompiledEffectNode {
         let mut option = EffectOption::new("Test");
         option.parameters = parameters;
@@ -1748,18 +1901,21 @@ mod tests {
                     size: Some(EffectGraphSize::new(320, 180)),
                     format: EffectTextureFormat::R8G8B8A8Unorm,
                     source: None,
+                    source_path: None,
                 },
                 CompiledEffectTexture {
                     name: "OUTPUT".to_string(),
                     size: Some(EffectGraphSize::new(640, 360)),
                     format: EffectTextureFormat::R8G8B8A8Unorm,
                     source: None,
+                    source_path: None,
                 },
                 CompiledEffectTexture {
                     name: "WORK".to_string(),
                     size: Some(EffectGraphSize::new(400, 200)),
                     format: EffectTextureFormat::R16G16B16A16Float,
                     source: None,
+                    source_path: None,
                 },
             ],
             samplers: Vec::new(),
@@ -2305,7 +2461,7 @@ impl WgpuCpuPresenter {
         let effect_executor = options
             .effect_graph
             .clone()
-            .map(|graph| EffectGraphExecutor::new(&device, graph))
+            .map(|graph| EffectGraphExecutor::new(&device, &queue, graph))
             .transpose()?;
 
         Ok(Self {
