@@ -7,6 +7,7 @@ pub use config::{CaptureOptions, Config, InputMode};
 pub use effect::{
     EffectDesc, EffectError, EffectGraphSize, EffectLibrary, EffectOption, EffectParameterDesc,
     EffectParameterKind, EffectPassDesc, EffectPassStyle, EffectSamplerDesc, EffectTextureDesc,
-    EffectTextureFormat, ScalingMode, ScalingType, calc_output_size,
+    EffectTextureFormat, ScalingMode, ScalingType, calc_output_size, calc_texture_size,
+    calc_texture_sizes,
 };
 pub use presets::default_scaling_modes;

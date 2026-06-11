@@ -26,6 +26,8 @@ pub enum EffectError {
     Missing(String),
     #[error("effect directory does not exist: {0}")]
     MissingEffectsDir(PathBuf),
+    #[error("effect `{name}` has no texture index {index}")]
+    TextureIndex { name: String, index: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -573,6 +575,48 @@ pub fn calc_output_size(
     };
 
     Ok(EffectGraphSize::new(width.max(1), height.max(1)))
+}
+
+pub fn calc_texture_size(
+    desc: &EffectDesc,
+    texture_index: usize,
+    input: EffectGraphSize,
+    output: EffectGraphSize,
+) -> Result<Option<EffectGraphSize>, EffectError> {
+    let texture = desc
+        .textures
+        .get(texture_index)
+        .ok_or_else(|| EffectError::TextureIndex {
+            name: desc.name.clone(),
+            index: texture_index,
+        })?;
+
+    let vars = [
+        ("INPUT_WIDTH", input.width as f64),
+        ("INPUT_HEIGHT", input.height as f64),
+        ("OUTPUT_WIDTH", output.width as f64),
+        ("OUTPUT_HEIGHT", output.height as f64),
+    ];
+    if let Some((width_expr, height_expr)) = &texture.size_expr {
+        return Ok(Some(EffectGraphSize::new(
+            eval_size_expr(width_expr, vars)?,
+            eval_size_expr(height_expr, vars)?,
+        )));
+    }
+    if texture.source.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(output))
+}
+
+pub fn calc_texture_sizes(
+    desc: &EffectDesc,
+    input: EffectGraphSize,
+    output: EffectGraphSize,
+) -> Result<Vec<Option<EffectGraphSize>>, EffectError> {
+    (0..desc.textures.len())
+        .map(|idx| calc_texture_size(desc, idx, input, output))
+        .collect()
 }
 
 fn eval_size_expr(expr: &str, vars: [(&str, f64); 4]) -> Result<u32, EffectError> {
@@ -1164,5 +1208,77 @@ mod tests {
         )
         .expect("size expression should evaluate");
         assert_eq!(size, EffectGraphSize::new(960, 600));
+    }
+
+    #[test]
+    fn calculates_texture_sizes() {
+        let desc = parse_effect_source(
+            "TextureSizes",
+            r#"
+//!MAGPIE EFFECT
+//!VERSION 4
+//!TEXTURE
+Texture2D WORK;
+//!WIDTH INPUT_WIDTH / 2
+//!HEIGHT OUTPUT_HEIGHT + 1
+//!FORMAT R16_FLOAT
+//!PASS 1
+//!IN INPUT
+//!OUT WORK
+//!BLOCK_SIZE 8
+//!NUM_THREADS 8
+void Pass1(uint2 pos, uint2 tid) {}
+//!PASS 2
+//!IN WORK
+//!OUT OUTPUT
+//!BLOCK_SIZE 8
+//!NUM_THREADS 8
+void Pass2(uint2 pos, uint2 tid) {}
+"#,
+        )
+        .expect("effect should parse");
+
+        let sizes = calc_texture_sizes(
+            &desc,
+            EffectGraphSize::new(320, 180),
+            EffectGraphSize::new(640, 360),
+        )
+        .expect("texture sizes should calculate");
+
+        assert_eq!(sizes[0], Some(EffectGraphSize::new(320, 180)));
+        assert_eq!(sizes[1], Some(EffectGraphSize::new(640, 360)));
+        assert_eq!(sizes[2], Some(EffectGraphSize::new(160, 361)));
+    }
+
+    #[test]
+    fn source_textures_do_not_report_graph_size() {
+        let desc = parse_effect_source(
+            "SourceTexture",
+            r#"
+//!MAGPIE EFFECT
+//!VERSION 4
+//!TEXTURE
+Texture2D LUT;
+//!SOURCE lut.png
+//!PASS 1
+//!IN INPUT, LUT
+//!OUT OUTPUT
+//!BLOCK_SIZE 8
+//!NUM_THREADS 8
+void Pass1(uint2 pos, uint2 tid) {}
+"#,
+        )
+        .expect("effect should parse");
+
+        let sizes = calc_texture_sizes(
+            &desc,
+            EffectGraphSize::new(320, 180),
+            EffectGraphSize::new(640, 360),
+        )
+        .expect("texture sizes should calculate");
+
+        assert_eq!(sizes[0], Some(EffectGraphSize::new(320, 180)));
+        assert_eq!(sizes[1], Some(EffectGraphSize::new(640, 360)));
+        assert_eq!(sizes[2], None);
     }
 }
