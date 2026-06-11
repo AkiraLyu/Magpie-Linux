@@ -1,7 +1,8 @@
 use magpie_core::{
-    EffectDesc, EffectError, EffectGraphSize, EffectLibrary, EffectOption, EffectPassDesc,
-    EffectPassStyle, EffectSamplerDesc, EffectSamplerFilterType, EffectTextureFormat, ScalingType,
-    calc_output_size, calc_texture_sizes,
+    EffectDesc, EffectError, EffectGraphSize, EffectLibrary, EffectOption, EffectParameterDesc,
+    EffectParameterKind, EffectPassDesc, EffectPassStyle, EffectSamplerDesc,
+    EffectSamplerFilterType, EffectTextureFormat, ScalingType, calc_output_size,
+    calc_texture_sizes,
 };
 use std::{
     fs, io,
@@ -41,6 +42,8 @@ pub enum RenderError {
     Device(String),
     #[error("failed to create effect compute pipeline: {0}")]
     Pipeline(String),
+    #[error("invalid effect parameter: {0}")]
+    Parameter(String),
     #[error("presenter frame source failed: {0}")]
     FrameSource(String),
     #[error("presenter input sink failed: {0}")]
@@ -152,6 +155,8 @@ pub struct CompiledEffectNode {
     pub appended: bool,
     pub textures: Vec<CompiledEffectTexture>,
     pub samplers: Vec<EffectSamplerDesc>,
+    pub params: Vec<EffectParameterDesc>,
+    pub uses_dynamic: bool,
     pub passes: Vec<CompiledEffectPass>,
 }
 
@@ -231,6 +236,102 @@ pub fn wgpu_texture_format(format: EffectTextureFormat) -> wgpu::TextureFormat {
 
 pub fn shader_source_from_spirv(bytes: &[u8]) -> wgpu::ShaderSource<'_> {
     wgpu::util::make_spirv(bytes)
+}
+
+pub fn pack_effect_constants(node: &CompiledEffectNode) -> Result<Vec<u8>, RenderError> {
+    let mut constants = Vec::new();
+    push_u32(&mut constants, node.input_size.width);
+    push_u32(&mut constants, node.input_size.height);
+    push_u32(&mut constants, node.output_size.width);
+    push_u32(&mut constants, node.output_size.height);
+    push_f32(&mut constants, reciprocal(node.input_size.width));
+    push_f32(&mut constants, reciprocal(node.input_size.height));
+    push_f32(&mut constants, reciprocal(node.output_size.width));
+    push_f32(&mut constants, reciprocal(node.output_size.height));
+    push_f32(
+        &mut constants,
+        node.output_size.width as f32 / node.input_size.width as f32,
+    );
+    push_f32(
+        &mut constants,
+        node.output_size.height as f32 / node.input_size.height as f32,
+    );
+
+    for pass in node.passes.iter().take(node.passes.len().saturating_sub(1)) {
+        if pass.style != EffectPassStyle::Pixel {
+            continue;
+        }
+        let texture_idx = *pass.outputs.first().ok_or_else(|| {
+            RenderError::Source(format!(
+                "{} pass {} has no output texture for PS-style constants",
+                pass.effect_name, pass.pass_index
+            ))
+        })?;
+        let size = node
+            .textures
+            .get(texture_idx)
+            .and_then(|texture| texture.size)
+            .ok_or_else(|| {
+                RenderError::Source(format!(
+                    "{} pass {} output texture {} has no graph size",
+                    pass.effect_name, pass.pass_index, texture_idx
+                ))
+            })?;
+        push_u32(&mut constants, size.width);
+        push_u32(&mut constants, size.height);
+        push_f32(&mut constants, reciprocal(size.width));
+        push_f32(&mut constants, reciprocal(size.height));
+    }
+
+    for param in &node.params {
+        match &param.kind {
+            EffectParameterKind::Float {
+                default, min, max, ..
+            } => {
+                let value = node
+                    .option
+                    .parameters
+                    .get(&param.name)
+                    .copied()
+                    .unwrap_or(*default);
+                if !value.is_finite() || value < *min || value > *max {
+                    return Err(RenderError::Parameter(format!(
+                        "{}.{}={} is outside [{}, {}]",
+                        node.option.name, param.name, value, min, max
+                    )));
+                }
+                push_f32(&mut constants, value);
+            }
+            EffectParameterKind::Int {
+                default, min, max, ..
+            } => {
+                let value = node
+                    .option
+                    .parameters
+                    .get(&param.name)
+                    .map(|value| value.round() as i32)
+                    .unwrap_or(*default);
+                if value < *min || value > *max {
+                    return Err(RenderError::Parameter(format!(
+                        "{}.{}={} is outside [{}, {}]",
+                        node.option.name, param.name, value, min, max
+                    )));
+                }
+                push_i32(&mut constants, value);
+            }
+        }
+    }
+
+    while constants.len() % 16 != 0 {
+        constants.push(0);
+    }
+    Ok(constants)
+}
+
+pub fn pack_dynamic_constants(frame_count: u32) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    bytes[0..4].copy_from_slice(&frame_count.to_ne_bytes());
+    bytes
 }
 
 pub struct CompiledEffectPipelines {
@@ -487,6 +588,22 @@ fn texture_sample_type(format: EffectTextureFormat) -> wgpu::TextureSampleType {
     }
 }
 
+fn reciprocal(value: u32) -> f32 {
+    1.0 / value.max(1) as f32
+}
+
+fn push_u32(bytes: &mut Vec<u8>, value: u32) {
+    bytes.extend_from_slice(&value.to_ne_bytes());
+}
+
+fn push_i32(bytes: &mut Vec<u8>, value: i32) {
+    bytes.extend_from_slice(&value.to_ne_bytes());
+}
+
+fn push_f32(bytes: &mut Vec<u8>, value: f32) {
+    bytes.extend_from_slice(&value.to_ne_bytes());
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuFrameFormat {
     Rgba8,
@@ -712,6 +829,8 @@ impl DxcCompiler {
                 appended: node.appended,
                 textures,
                 samplers: node.desc.samplers.clone(),
+                params: node.desc.params.clone(),
+                uses_dynamic: node.desc.flags.use_dynamic,
                 passes,
             });
         }
@@ -915,6 +1034,7 @@ fn dxc_compat_source(source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn rewrites_jinc_vector_ternary_for_dxc() {
@@ -935,6 +1055,140 @@ mod tests {
         assert!(rewritten.contains("#define KERNELSIZE 3"));
         assert!(rewritten.contains("#define KERNELHALFSIZE 1"));
         assert!(rewritten.contains("#define KERNELLEN 9"));
+    }
+
+    #[test]
+    fn packs_effect_constants_like_magpie_cb1() {
+        let node = test_compiled_node(HashMap::from([
+            ("sharpness".to_string(), 0.75),
+            ("taps".to_string(), 2.6),
+        ]));
+
+        let constants = pack_effect_constants(&node).expect("constants should pack");
+
+        assert_eq!(constants.len(), 64);
+        assert_eq!(read_u32(&constants, 0), 320);
+        assert_eq!(read_u32(&constants, 1), 180);
+        assert_eq!(read_u32(&constants, 2), 640);
+        assert_eq!(read_u32(&constants, 3), 360);
+        assert_eq!(read_f32(&constants, 4), 1.0 / 320.0);
+        assert_eq!(read_f32(&constants, 5), 1.0 / 180.0);
+        assert_eq!(read_f32(&constants, 6), 1.0 / 640.0);
+        assert_eq!(read_f32(&constants, 7), 1.0 / 360.0);
+        assert_eq!(read_f32(&constants, 8), 2.0);
+        assert_eq!(read_f32(&constants, 9), 2.0);
+        assert_eq!(read_u32(&constants, 10), 400);
+        assert_eq!(read_u32(&constants, 11), 200);
+        assert_eq!(read_f32(&constants, 12), 1.0 / 400.0);
+        assert_eq!(read_f32(&constants, 13), 1.0 / 200.0);
+        assert_eq!(read_f32(&constants, 14), 0.75);
+        assert_eq!(read_i32(&constants, 15), 3);
+    }
+
+    #[test]
+    fn rejects_out_of_range_effect_constants() {
+        let node = test_compiled_node(HashMap::from([("sharpness".to_string(), 2.0)]));
+
+        let err = pack_effect_constants(&node).expect_err("parameter should be rejected");
+
+        assert!(matches!(err, RenderError::Parameter(_)));
+    }
+
+    #[test]
+    fn packs_dynamic_constants_to_constant_buffer_size() {
+        let constants = pack_dynamic_constants(42);
+
+        assert_eq!(u32::from_ne_bytes(constants[0..4].try_into().unwrap()), 42);
+        assert_eq!(&constants[4..], &[0; 12]);
+    }
+
+    fn test_compiled_node(parameters: HashMap<String, f32>) -> CompiledEffectNode {
+        let mut option = EffectOption::new("Test");
+        option.parameters = parameters;
+        CompiledEffectNode {
+            option,
+            input_size: EffectGraphSize::new(320, 180),
+            output_size: EffectGraphSize::new(640, 360),
+            appended: false,
+            textures: vec![
+                CompiledEffectTexture {
+                    name: "INPUT".to_string(),
+                    size: Some(EffectGraphSize::new(320, 180)),
+                    format: EffectTextureFormat::R8G8B8A8Unorm,
+                    source: None,
+                },
+                CompiledEffectTexture {
+                    name: "OUTPUT".to_string(),
+                    size: Some(EffectGraphSize::new(640, 360)),
+                    format: EffectTextureFormat::R8G8B8A8Unorm,
+                    source: None,
+                },
+                CompiledEffectTexture {
+                    name: "WORK".to_string(),
+                    size: Some(EffectGraphSize::new(400, 200)),
+                    format: EffectTextureFormat::R16G16B16A16Float,
+                    source: None,
+                },
+            ],
+            samplers: Vec::new(),
+            params: vec![
+                EffectParameterDesc {
+                    name: "sharpness".to_string(),
+                    label: None,
+                    kind: EffectParameterKind::Float {
+                        default: 0.5,
+                        min: 0.0,
+                        max: 1.0,
+                        step: 0.1,
+                    },
+                },
+                EffectParameterDesc {
+                    name: "taps".to_string(),
+                    label: None,
+                    kind: EffectParameterKind::Int {
+                        default: 2,
+                        min: 1,
+                        max: 4,
+                        step: 1,
+                    },
+                },
+            ],
+            uses_dynamic: false,
+            passes: vec![
+                CompiledEffectPass {
+                    effect_name: "Test".to_string(),
+                    pass_index: 1,
+                    inputs: vec![0],
+                    outputs: vec![2],
+                    num_threads: [8, 8, 1],
+                    block_size: [8, 8],
+                    style: EffectPassStyle::Pixel,
+                    spirv: Vec::new(),
+                },
+                CompiledEffectPass {
+                    effect_name: "Test".to_string(),
+                    pass_index: 2,
+                    inputs: vec![2],
+                    outputs: vec![1],
+                    num_threads: [8, 8, 1],
+                    block_size: [8, 8],
+                    style: EffectPassStyle::Compute,
+                    spirv: Vec::new(),
+                },
+            ],
+        }
+    }
+
+    fn read_u32(bytes: &[u8], word: usize) -> u32 {
+        u32::from_ne_bytes(bytes[word * 4..word * 4 + 4].try_into().unwrap())
+    }
+
+    fn read_i32(bytes: &[u8], word: usize) -> i32 {
+        i32::from_ne_bytes(bytes[word * 4..word * 4 + 4].try_into().unwrap())
+    }
+
+    fn read_f32(bytes: &[u8], word: usize) -> f32 {
+        f32::from_ne_bytes(bytes[word * 4..word * 4 + 4].try_into().unwrap())
     }
 }
 
