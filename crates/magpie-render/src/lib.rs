@@ -117,6 +117,34 @@ impl EffectGraph {
 }
 
 #[derive(Debug, Clone)]
+pub struct CompiledEffectPass {
+    pub effect_name: String,
+    pub pass_index: u32,
+    pub spirv: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledEffectNode {
+    pub option: EffectOption,
+    pub input_size: EffectGraphSize,
+    pub output_size: EffectGraphSize,
+    pub appended: bool,
+    pub passes: Vec<CompiledEffectPass>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledEffectGraph {
+    pub nodes: Vec<CompiledEffectNode>,
+    pub final_size: EffectGraphSize,
+}
+
+impl CompiledEffectGraph {
+    pub fn pass_count(&self) -> usize {
+        self.nodes.iter().map(|node| node.passes.len()).sum()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct GeneratedPassSource {
     pub effect_name: String,
     pub pass_index: u32,
@@ -335,6 +363,39 @@ impl DxcCompiler {
             .iter()
             .map(|source| self.compile_pass(source))
             .collect()
+    }
+
+    pub fn compile_graph(&self, graph: &EffectGraph) -> Result<CompiledEffectGraph, RenderError> {
+        let mut nodes = Vec::with_capacity(graph.nodes.len());
+        for node in &graph.nodes {
+            let sources = generate_pass_sources(
+                &node.desc,
+                ShaderGenerationOptions {
+                    fp16: false,
+                    inline_params: false,
+                },
+            )?;
+            let mut passes = Vec::with_capacity(sources.len());
+            for source in &sources {
+                passes.push(CompiledEffectPass {
+                    effect_name: source.effect_name.clone(),
+                    pass_index: source.pass_index,
+                    spirv: self.compile_pass(source)?,
+                });
+            }
+            nodes.push(CompiledEffectNode {
+                option: node.option.clone(),
+                input_size: node.input_size,
+                output_size: node.output_size,
+                appended: node.appended,
+                passes,
+            });
+        }
+
+        Ok(CompiledEffectGraph {
+            nodes,
+            final_size: graph.final_size,
+        })
     }
 
     pub fn compile_pass(&self, source: &GeneratedPassSource) -> Result<Vec<u8>, RenderError> {
