@@ -9,6 +9,11 @@ use std::{
     sync::Arc,
 };
 
+pub const HLSL_CBUFFER_BINDING_BASE: u32 = 0;
+pub const HLSL_TEXTURE_BINDING_BASE: u32 = 64;
+pub const HLSL_SAMPLER_BINDING_BASE: u32 = 128;
+pub const HLSL_UAV_BINDING_BASE: u32 = 192;
+
 #[derive(Debug, thiserror::Error)]
 pub enum RenderError {
     #[error(transparent)]
@@ -416,6 +421,18 @@ impl DxcCompiler {
             .arg("__M")
             .arg("-spirv")
             .arg("-fspv-target-env=vulkan1.1")
+            .arg("-fvk-b-shift")
+            .arg(HLSL_CBUFFER_BINDING_BASE.to_string())
+            .arg("0")
+            .arg("-fvk-t-shift")
+            .arg(HLSL_TEXTURE_BINDING_BASE.to_string())
+            .arg("0")
+            .arg("-fvk-s-shift")
+            .arg(HLSL_SAMPLER_BINDING_BASE.to_string())
+            .arg("0")
+            .arg("-fvk-u-shift")
+            .arg(HLSL_UAV_BINDING_BASE.to_string())
+            .arg("0")
             .arg("-Fo")
             .arg(&output_path);
         for include_dir in &self.include_dirs {
