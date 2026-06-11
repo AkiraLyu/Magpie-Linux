@@ -5,17 +5,18 @@ use magpie_capture::{
     PixelFormat,
 };
 use magpie_core::{
-    CaptureOptions, Config, EffectGraphSize, EffectLibrary, EffectOption, InputMode, ScalingMode,
-    ScalingType, default_scaling_modes,
+    Config, EffectGraphSize, EffectLibrary, EffectOption, InputMode, ScalingMode, ScalingType,
+    default_scaling_modes,
 };
 use magpie_portal::{
     InputMapper, KeyState, PointerButtonState, PointerPosition, PortalClient, PortalInput,
     PortalSession, XdgDesktopPortalClient, XdgRemoteDesktopInput,
 };
 use magpie_render::{
-    AppendBicubic, CpuFrame, CpuFrameFormat, DxcCompiler, EffectGraph, PresenterButtonState,
-    PresenterFilter, PresenterInputEvent, PresenterMouseButton, PresenterOptions,
-    create_compute_pipelines, request_headless_device, run_cpu_frame_presenter_with_input,
+    AppendBicubic, CompiledEffectGraph, CpuFrame, CpuFrameFormat, DxcCompiler, EffectGraph,
+    PresenterButtonState, PresenterFilter, PresenterInputEvent, PresenterMouseButton,
+    PresenterOptions, create_compute_pipelines, request_headless_device,
+    run_cpu_frame_presenter_with_input,
 };
 use std::{
     collections::HashMap,
@@ -170,83 +171,47 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     let mut effects = resolve_effects(&args, &config)?;
     apply_params(&mut effects, &args.params)?;
 
-    let graph = EffectGraph::build(
-        &library,
-        &effects,
-        args.input_size,
-        args.target_size,
-        AppendBicubic::WindowedFill,
-    )?;
+    let mut capture = config.capture.clone();
+    if let Some(fps_limit) = args.fps_limit {
+        capture.fps_limit = Some(fps_limit);
+    }
+    if let Some(crop) = args.crop {
+        capture.crop = Some(crop);
+    }
 
-    println!("Scaling plan");
+    println!("Session configuration");
     println!("  config: {}", config_path.display());
     println!("  effects: {}", library.effects_dir().display());
-    println!(
-        "  input: {}x{}",
-        args.input_size.width, args.input_size.height
-    );
     println!(
         "  target: {}x{}",
         args.target_size.width, args.target_size.height
     );
-    if let Some(fps_limit) = args.fps_limit.or(config.capture.fps_limit) {
+    if let Some(fps_limit) = capture.fps_limit {
         println!("  fps limit: {fps_limit}");
     }
-    if let Some(crop) = args.crop.or(config.capture.crop) {
+    if let Some(crop) = capture.crop {
         println!(
             "  crop: left={} top={} width={} height={}",
             crop[0], crop[1], crop[2], crop[3]
         );
     }
-    for (idx, node) in graph.nodes.iter().enumerate() {
-        let suffix = if node.appended { " (auto Bicubic)" } else { "" };
-        println!(
-            "  {}. {}{}: {}x{} -> {}x{}",
-            idx + 1,
-            node.option.name,
-            suffix,
-            node.input_size.width,
-            node.input_size.height,
-            node.output_size.width,
-            node.output_size.height
-        );
-    }
-    let presenter_filter = presenter_filter_for_graph(&graph);
-    println!("  presenter filter: {presenter_filter:?}");
-
-    let should_compile_effects = args.compile_effects || args.validate_pipelines || !args.dry_run;
-    let compiled_graph = if should_compile_effects {
-        let compiler = DxcCompiler::new(args.dxc.clone())
-            .with_include_dirs(collect_include_dirs(library.effects_dir())?);
-        let compiled = compiler.compile_graph(&graph)?;
-        let spirv_bytes = compiled
-            .nodes
-            .iter()
-            .flat_map(|node| node.passes.iter())
-            .map(|pass| pass.spirv.len())
-            .sum::<usize>();
-        println!(
-            "  compiled graph: {} nodes, {} passes, {} bytes SPIR-V",
-            compiled.nodes.len(),
-            compiled.pass_count(),
-            spirv_bytes
-        );
-        Some(compiled)
-    } else {
-        None
-    };
-
-    if args.validate_pipelines {
-        let (device, _queue) = request_headless_device()?;
-        let pipelines = create_compute_pipelines(&device, compiled_graph.as_ref().unwrap())?;
-        println!(
-            "  validated pipelines: {} nodes, {} passes",
-            pipelines.nodes.len(),
-            pipelines.pass_count()
-        );
-    }
 
     if args.dry_run {
+        let graph = build_effect_graph(&library, &effects, args.input_size, args.target_size)?;
+        print_scaling_plan("planned", args.input_size, &graph);
+        let presenter_filter = presenter_filter_for_graph(&graph);
+        println!("  presenter filter: {presenter_filter:?}");
+        let compiled_graph = compile_selected_graph(
+            &args,
+            &library,
+            &graph,
+            args.compile_effects || args.validate_pipelines,
+        )?;
+
+        if args.validate_pipelines {
+            validate_compiled_graph(compiled_graph.as_ref().unwrap())?;
+        }
+
         return Ok(());
     }
 
@@ -255,16 +220,6 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     } else {
         config.input.clone()
     };
-    let mut capture = CaptureOptions {
-        fps_limit: config.capture.fps_limit,
-        ..config.capture.clone()
-    };
-    if let Some(fps_limit) = args.fps_limit {
-        capture.fps_limit = Some(fps_limit);
-    }
-    if let Some(crop) = args.crop {
-        capture.crop = Some(crop);
-    }
 
     let portal = XdgDesktopPortalClient::new();
     let session = portal
@@ -294,13 +249,29 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         println!("  restore token: refreshed in {}", config_path.display());
     }
 
+    let stream_size = session.stream.size;
+    validate_capture_region(stream_size, capture.crop)?;
+    let (source_size, source_origin) =
+        capture_source_region(stream_size, capture.crop, args.input_size);
+    let graph_input_size = EffectGraphSize::new(source_size.0, source_size.1);
+    let graph = build_effect_graph(&library, &effects, graph_input_size, args.target_size)?;
+    print_scaling_plan("captured", graph_input_size, &graph);
+    let presenter_filter = presenter_filter_for_graph(&graph);
+    println!("  presenter filter: {presenter_filter:?}");
+    let compiled_graph = compile_selected_graph(
+        &args,
+        &library,
+        &graph,
+        args.compile_effects || args.validate_pipelines || args.capture_smoke_frames == 0,
+    )?;
+
+    if args.validate_pipelines {
+        validate_compiled_graph(compiled_graph.as_ref().unwrap())?;
+    }
+
     let input_tx = if matches!(session.input_mode, InputMode::PortalRemoteDesktop) {
-        let source_size = session
-            .stream
-            .size
-            .unwrap_or((args.input_size.width, args.input_size.height));
         Some(
-            start_input_forwarder(&session, source_size, graph.final_size)
+            start_input_forwarder(&session, source_size, source_origin, graph.final_size)
                 .await
                 .context("starting portal input forwarder")?,
         )
@@ -341,6 +312,114 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+fn build_effect_graph(
+    library: &EffectLibrary,
+    effects: &[EffectOption],
+    input_size: EffectGraphSize,
+    target_size: EffectGraphSize,
+) -> Result<EffectGraph> {
+    EffectGraph::build(
+        library,
+        effects,
+        input_size,
+        target_size,
+        AppendBicubic::WindowedFill,
+    )
+    .map_err(Into::into)
+}
+
+fn print_scaling_plan(input_label: &str, input_size: EffectGraphSize, graph: &EffectGraph) {
+    println!("Scaling plan");
+    println!(
+        "  input ({input_label}): {}x{}",
+        input_size.width, input_size.height
+    );
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        let suffix = if node.appended { " (auto Bicubic)" } else { "" };
+        println!(
+            "  {}. {}{}: {}x{} -> {}x{}",
+            idx + 1,
+            node.option.name,
+            suffix,
+            node.input_size.width,
+            node.input_size.height,
+            node.output_size.width,
+            node.output_size.height
+        );
+    }
+}
+
+fn compile_selected_graph(
+    args: &ScaleArgs,
+    library: &EffectLibrary,
+    graph: &EffectGraph,
+    should_compile: bool,
+) -> Result<Option<CompiledEffectGraph>> {
+    if !should_compile {
+        return Ok(None);
+    }
+
+    let compiler = DxcCompiler::new(args.dxc.clone())
+        .with_include_dirs(collect_include_dirs(library.effects_dir())?);
+    let compiled = compiler.compile_graph(graph)?;
+    let spirv_bytes = compiled
+        .nodes
+        .iter()
+        .flat_map(|node| node.passes.iter())
+        .map(|pass| pass.spirv.len())
+        .sum::<usize>();
+    println!(
+        "  compiled graph: {} nodes, {} passes, {} bytes SPIR-V",
+        compiled.nodes.len(),
+        compiled.pass_count(),
+        spirv_bytes
+    );
+    Ok(Some(compiled))
+}
+
+fn validate_compiled_graph(compiled_graph: &CompiledEffectGraph) -> Result<()> {
+    let (device, _queue) = request_headless_device()?;
+    let pipelines = create_compute_pipelines(&device, compiled_graph)?;
+    println!(
+        "  validated pipelines: {} nodes, {} passes",
+        pipelines.nodes.len(),
+        pipelines.pass_count()
+    );
+    Ok(())
+}
+
+fn validate_capture_region(stream_size: Option<(u32, u32)>, crop: Option<[u32; 4]>) -> Result<()> {
+    let (Some((stream_width, stream_height)), Some([left, top, width, height])) =
+        (stream_size, crop)
+    else {
+        return Ok(());
+    };
+    let right = left.checked_add(width);
+    let bottom = top.checked_add(height);
+    if right.is_none_or(|right| right > stream_width)
+        || bottom.is_none_or(|bottom| bottom > stream_height)
+    {
+        bail!(
+            "crop left={left} top={top} width={width} height={height} exceeds portal stream {stream_width}x{stream_height}"
+        );
+    }
+    Ok(())
+}
+
+fn capture_source_region(
+    stream_size: Option<(u32, u32)>,
+    crop: Option<[u32; 4]>,
+    fallback: EffectGraphSize,
+) -> ((u32, u32), (u32, u32)) {
+    if let Some([left, top, width, height]) = crop {
+        return ((width, height), (left, top));
+    }
+    (
+        stream_size.unwrap_or((fallback.width, fallback.height)),
+        (0, 0),
+    )
 }
 
 fn effects(args: EffectsArgs) -> Result<()> {
@@ -692,6 +771,7 @@ fn run_presenter(
 async fn start_input_forwarder(
     session: &PortalSession,
     source_size: (u32, u32),
+    source_origin: (u32, u32),
     dest_size: EffectGraphSize,
 ) -> Result<mpsc::UnboundedSender<PresenterInputEvent>> {
     let input = XdgRemoteDesktopInput::new(session)
@@ -699,7 +779,7 @@ async fn start_input_forwarder(
         .context("connecting to RemoteDesktop input session")?;
     let mapper = InputMapper {
         source_size,
-        source_origin: (0, 0),
+        source_origin,
         dest_size: (dest_size.width, dest_size.height),
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -926,5 +1006,37 @@ fn display_format(format: PixelFormat) -> &'static str {
     match format {
         PixelFormat::Rgba8 => "RGBA8",
         PixelFormat::Bgra8 => "BGRA8",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_source_region_uses_portal_stream_size() {
+        let (size, origin) =
+            capture_source_region(Some((1920, 1080)), None, EffectGraphSize::new(1280, 720));
+
+        assert_eq!(size, (1920, 1080));
+        assert_eq!(origin, (0, 0));
+    }
+
+    #[test]
+    fn capture_source_region_uses_crop_size_and_origin() {
+        let (size, origin) = capture_source_region(
+            Some((1920, 1080)),
+            Some([100, 50, 640, 360]),
+            EffectGraphSize::new(1280, 720),
+        );
+
+        assert_eq!(size, (640, 360));
+        assert_eq!(origin, (100, 50));
+    }
+
+    #[test]
+    fn validates_crop_against_known_stream_size() {
+        assert!(validate_capture_region(Some((800, 600)), Some([10, 10, 100, 100])).is_ok());
+        assert!(validate_capture_region(Some((800, 600)), Some([700, 500, 200, 200])).is_err());
     }
 }
