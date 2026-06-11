@@ -1,7 +1,7 @@
 use magpie_core::{
     EffectDesc, EffectError, EffectGraphSize, EffectLibrary, EffectOption, EffectParameterDesc,
-    EffectParameterKind, EffectPassDesc, EffectPassStyle, EffectSamplerDesc,
-    EffectSamplerFilterType, EffectTextureFormat, ScalingType, calc_output_size,
+    EffectParameterKind, EffectPassDesc, EffectPassStyle, EffectSamplerAddressType,
+    EffectSamplerDesc, EffectSamplerFilterType, EffectTextureFormat, ScalingType, calc_output_size,
     calc_texture_sizes,
 };
 use std::{
@@ -234,6 +234,32 @@ pub fn wgpu_texture_format(format: EffectTextureFormat) -> wgpu::TextureFormat {
     }
 }
 
+pub fn wgpu_storage_texture_format(format: EffectTextureFormat) -> wgpu::TextureFormat {
+    match format {
+        EffectTextureFormat::R32G32B32A32Float
+        | EffectTextureFormat::R16G16B16A16Float
+        | EffectTextureFormat::R16G16B16A16Unorm
+        | EffectTextureFormat::R16G16B16A16Snorm
+        | EffectTextureFormat::R10G10B10A2Unorm
+        | EffectTextureFormat::R11G11B10Float
+        | EffectTextureFormat::R8G8B8A8Unorm
+        | EffectTextureFormat::R8G8B8A8Snorm
+        | EffectTextureFormat::Unknown => wgpu::TextureFormat::Rgba32Float,
+        EffectTextureFormat::R32G32Float
+        | EffectTextureFormat::R16G16Float
+        | EffectTextureFormat::R16G16Unorm
+        | EffectTextureFormat::R16G16Snorm
+        | EffectTextureFormat::R8G8Unorm
+        | EffectTextureFormat::R8G8Snorm => wgpu::TextureFormat::Rg32Float,
+        EffectTextureFormat::R32Float
+        | EffectTextureFormat::R16Float
+        | EffectTextureFormat::R16Unorm
+        | EffectTextureFormat::R16Snorm
+        | EffectTextureFormat::R8Unorm
+        | EffectTextureFormat::R8Snorm => wgpu::TextureFormat::R32Float,
+    }
+}
+
 pub fn shader_source_from_spirv(bytes: &[u8]) -> wgpu::ShaderSource<'_> {
     wgpu::util::make_spirv(bytes)
 }
@@ -332,6 +358,285 @@ pub fn pack_dynamic_constants(frame_count: u32) -> [u8; 16] {
     let mut bytes = [0u8; 16];
     bytes[0..4].copy_from_slice(&frame_count.to_ne_bytes());
     bytes
+}
+
+pub struct EffectGraphExecutor {
+    graph: CompiledEffectGraph,
+    pipelines: CompiledEffectPipelines,
+    nodes: Vec<EffectRuntimeNode>,
+    dynamic_buffer: wgpu::Buffer,
+    frame_count: u32,
+}
+
+pub struct EffectGraphOutput<'a> {
+    pub view: &'a wgpu::TextureView,
+    pub size: EffectGraphSize,
+}
+
+impl EffectGraphExecutor {
+    pub fn new(device: &wgpu::Device, graph: CompiledEffectGraph) -> Result<Self, RenderError> {
+        let pipelines = create_compute_pipelines(device, &graph)?;
+        let nodes = graph
+            .nodes
+            .iter()
+            .map(|node| EffectRuntimeNode::new(device, node))
+            .collect::<Result<Vec<_>, _>>()?;
+        let dynamic_buffer = {
+            use wgpu::util::DeviceExt;
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("magpie-effect-dynamic-constants"),
+                contents: &pack_dynamic_constants(0),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            })
+        };
+
+        Ok(Self {
+            graph,
+            pipelines,
+            nodes,
+            dynamic_buffer,
+            frame_count: 0,
+        })
+    }
+
+    pub fn dispatch<'a>(
+        &'a mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        input_view: &wgpu::TextureView,
+    ) -> Result<EffectGraphOutput<'a>, RenderError> {
+        if self.nodes.is_empty() {
+            return Err(RenderError::Pipeline(
+                "cannot dispatch an empty effect graph".to_string(),
+            ));
+        }
+
+        self.frame_count = self.frame_count.wrapping_add(1);
+        queue.write_buffer(
+            &self.dynamic_buffer,
+            0,
+            &pack_dynamic_constants(self.frame_count),
+        );
+
+        for node_idx in 0..self.nodes.len() {
+            let input = if node_idx == 0 {
+                input_view
+            } else {
+                self.nodes[node_idx - 1].texture_view(1)?
+            };
+            self.nodes[node_idx].dispatch(
+                device,
+                encoder,
+                &self.graph.nodes[node_idx],
+                &self.pipelines.nodes[node_idx],
+                &self.dynamic_buffer,
+                input,
+            )?;
+        }
+
+        let last = self.nodes.last().expect("checked non-empty graph");
+        Ok(EffectGraphOutput {
+            view: last.texture_view(1)?,
+            size: self.graph.final_size,
+        })
+    }
+}
+
+struct EffectRuntimeNode {
+    textures: Vec<Option<EffectRuntimeTexture>>,
+    samplers: Vec<wgpu::Sampler>,
+    constants: wgpu::Buffer,
+}
+
+struct EffectRuntimeTexture {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+impl EffectRuntimeNode {
+    fn new(device: &wgpu::Device, node: &CompiledEffectNode) -> Result<Self, RenderError> {
+        let constants = pack_effect_constants(node)?;
+        let constants = {
+            use wgpu::util::DeviceExt;
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(&format!("magpie-effect-{}-constants", node.option.name)),
+                contents: &constants,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            })
+        };
+
+        let mut textures = Vec::with_capacity(node.textures.len());
+        for (idx, texture) in node.textures.iter().enumerate() {
+            if idx == 0 {
+                textures.push(None);
+                continue;
+            }
+            if texture.source.is_some() {
+                return Err(RenderError::Source(format!(
+                    "{} source texture `{}` is not loaded yet",
+                    node.option.name, texture.name
+                )));
+            }
+            let size = texture.size.ok_or_else(|| {
+                RenderError::Source(format!(
+                    "{} texture `{}` has no graph size",
+                    node.option.name, texture.name
+                ))
+            })?;
+            let format = wgpu_storage_texture_format(texture.format);
+            let gpu_texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(&format!(
+                    "magpie-effect-{}-texture-{}",
+                    node.option.name, texture.name
+                )),
+                size: wgpu::Extent3d {
+                    width: size.width,
+                    height: size.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = gpu_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            textures.push(Some(EffectRuntimeTexture {
+                _texture: gpu_texture,
+                view,
+            }));
+        }
+
+        let samplers = node
+            .samplers
+            .iter()
+            .map(|sampler| {
+                device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some(&format!(
+                        "magpie-effect-{}-sampler-{}",
+                        node.option.name, sampler.name
+                    )),
+                    address_mode_u: sampler_address_mode(sampler.address_type),
+                    address_mode_v: sampler_address_mode(sampler.address_type),
+                    address_mode_w: sampler_address_mode(sampler.address_type),
+                    mag_filter: sampler_filter_mode(sampler.filter_type),
+                    min_filter: sampler_filter_mode(sampler.filter_type),
+                    mipmap_filter: wgpu::FilterMode::Nearest,
+                    ..Default::default()
+                })
+            })
+            .collect();
+
+        Ok(Self {
+            textures,
+            samplers,
+            constants,
+        })
+    }
+
+    fn dispatch(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        node: &CompiledEffectNode,
+        pipeline_node: &EffectPipelineNode,
+        dynamic_buffer: &wgpu::Buffer,
+        input_view: &wgpu::TextureView,
+    ) -> Result<(), RenderError> {
+        for (pass, pipeline) in node.passes.iter().zip(&pipeline_node.passes) {
+            let bind_group =
+                self.create_pass_bind_group(device, pass, pipeline, dynamic_buffer, input_view)?;
+            let workgroups = dispatch_workgroups_for_pass(node, pass)?;
+            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(&format!(
+                    "magpie-effect-{}-pass-{}",
+                    pass.effect_name, pass.pass_index
+                )),
+                timestamp_writes: None,
+            });
+            compute_pass.set_pipeline(&pipeline.pipeline);
+            compute_pass.set_bind_group(0, &bind_group, &[]);
+            compute_pass.dispatch_workgroups(workgroups[0], workgroups[1], workgroups[2]);
+        }
+        Ok(())
+    }
+
+    fn create_pass_bind_group(
+        &self,
+        device: &wgpu::Device,
+        pass: &CompiledEffectPass,
+        pipeline: &EffectComputePipeline,
+        dynamic_buffer: &wgpu::Buffer,
+        input_view: &wgpu::TextureView,
+    ) -> Result<wgpu::BindGroup, RenderError> {
+        let mut entries = vec![
+            wgpu::BindGroupEntry {
+                binding: HLSL_CBUFFER_BINDING_BASE,
+                resource: self.constants.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: HLSL_CBUFFER_BINDING_BASE + 1,
+                resource: dynamic_buffer.as_entire_binding(),
+            },
+        ];
+
+        for (slot, texture_idx) in pass.inputs.iter().copied().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: HLSL_TEXTURE_BINDING_BASE + slot as u32,
+                resource: wgpu::BindingResource::TextureView(
+                    self.texture_view_or_input(texture_idx, input_view)?,
+                ),
+            });
+        }
+
+        for (slot, texture_idx) in pass.outputs.iter().copied().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: HLSL_UAV_BINDING_BASE + slot as u32,
+                resource: wgpu::BindingResource::TextureView(self.texture_view(texture_idx)?),
+            });
+        }
+
+        for (slot, sampler) in self.samplers.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: HLSL_SAMPLER_BINDING_BASE + slot as u32,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            });
+        }
+
+        entries.sort_by_key(|entry| entry.binding);
+        Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!(
+                "magpie-effect-{}-pass-{}-bind-group",
+                pass.effect_name, pass.pass_index
+            )),
+            layout: &pipeline.bind_group_layout,
+            entries: &entries,
+        }))
+    }
+
+    fn texture_view_or_input<'a>(
+        &'a self,
+        texture_idx: usize,
+        input_view: &'a wgpu::TextureView,
+    ) -> Result<&'a wgpu::TextureView, RenderError> {
+        if texture_idx == 0 {
+            return Ok(input_view);
+        }
+        self.texture_view(texture_idx)
+    }
+
+    fn texture_view(&self, texture_idx: usize) -> Result<&wgpu::TextureView, RenderError> {
+        self.textures
+            .get(texture_idx)
+            .and_then(Option::as_ref)
+            .map(|texture| &texture.view)
+            .ok_or_else(|| RenderError::Source(format!("missing runtime texture {texture_idx}")))
+    }
 }
 
 pub struct CompiledEffectPipelines {
@@ -489,9 +794,14 @@ fn pass_bind_group_layout_entries(
                 pass.effect_name, pass.pass_index, texture_idx
             ))
         })?;
+        let format = if texture_idx == 0 {
+            wgpu_texture_format(texture.format)
+        } else {
+            wgpu_storage_texture_format(texture.format)
+        };
         entries.push(texture_binding(
             HLSL_TEXTURE_BINDING_BASE + slot as u32,
-            texture_sample_type(texture.format),
+            texture_sample_type(format),
         ));
     }
 
@@ -504,7 +814,7 @@ fn pass_bind_group_layout_entries(
         })?;
         entries.push(storage_texture_binding(
             HLSL_UAV_BINDING_BASE + slot as u32,
-            wgpu_texture_format(texture.format),
+            wgpu_storage_texture_format(texture.format),
         ));
     }
 
@@ -579,12 +889,54 @@ fn sampler_binding(
     }
 }
 
-fn texture_sample_type(format: EffectTextureFormat) -> wgpu::TextureSampleType {
+pub fn dispatch_workgroups_for_pass(
+    node: &CompiledEffectNode,
+    pass: &CompiledEffectPass,
+) -> Result<[u32; 3], RenderError> {
+    let texture_idx = *pass.outputs.first().ok_or_else(|| {
+        RenderError::Source(format!(
+            "{} pass {} has no output texture",
+            pass.effect_name, pass.pass_index
+        ))
+    })?;
+    let size = node
+        .textures
+        .get(texture_idx)
+        .and_then(|texture| texture.size)
+        .ok_or_else(|| {
+            RenderError::Source(format!(
+                "{} pass {} output texture {} has no graph size",
+                pass.effect_name, pass.pass_index, texture_idx
+            ))
+        })?;
+
+    Ok([
+        size.width.div_ceil(pass.block_size[0].max(1)),
+        size.height.div_ceil(pass.block_size[1].max(1)),
+        1,
+    ])
+}
+
+fn texture_sample_type(format: wgpu::TextureFormat) -> wgpu::TextureSampleType {
     match format {
-        EffectTextureFormat::R32G32B32A32Float
-        | EffectTextureFormat::R32G32Float
-        | EffectTextureFormat::R32Float => wgpu::TextureSampleType::Float { filterable: false },
+        wgpu::TextureFormat::Rgba32Float
+        | wgpu::TextureFormat::Rg32Float
+        | wgpu::TextureFormat::R32Float => wgpu::TextureSampleType::Float { filterable: false },
         _ => wgpu::TextureSampleType::Float { filterable: true },
+    }
+}
+
+fn sampler_address_mode(address_type: EffectSamplerAddressType) -> wgpu::AddressMode {
+    match address_type {
+        EffectSamplerAddressType::Clamp => wgpu::AddressMode::ClampToEdge,
+        EffectSamplerAddressType::Wrap => wgpu::AddressMode::Repeat,
+    }
+}
+
+fn sampler_filter_mode(filter_type: EffectSamplerFilterType) -> wgpu::FilterMode {
+    match filter_type {
+        EffectSamplerFilterType::Linear => wgpu::FilterMode::Linear,
+        EffectSamplerFilterType::Point => wgpu::FilterMode::Nearest,
     }
 }
 
@@ -1100,6 +1452,36 @@ mod tests {
 
         assert_eq!(u32::from_ne_bytes(constants[0..4].try_into().unwrap()), 42);
         assert_eq!(&constants[4..], &[0; 12]);
+    }
+
+    #[test]
+    fn calculates_dispatch_workgroups_from_output_texture() {
+        let node = test_compiled_node(HashMap::new());
+
+        assert_eq!(
+            dispatch_workgroups_for_pass(&node, &node.passes[0]).unwrap(),
+            [50, 25, 1]
+        );
+        assert_eq!(
+            dispatch_workgroups_for_pass(&node, &node.passes[1]).unwrap(),
+            [80, 45, 1]
+        );
+    }
+
+    #[test]
+    fn maps_effect_formats_to_storage_texture_formats() {
+        assert_eq!(
+            wgpu_storage_texture_format(EffectTextureFormat::R8G8B8A8Unorm),
+            wgpu::TextureFormat::Rgba32Float
+        );
+        assert_eq!(
+            wgpu_storage_texture_format(EffectTextureFormat::R16G16Float),
+            wgpu::TextureFormat::Rg32Float
+        );
+        assert_eq!(
+            wgpu_storage_texture_format(EffectTextureFormat::R8Unorm),
+            wgpu::TextureFormat::R32Float
+        );
     }
 
     fn test_compiled_node(parameters: HashMap<String, f32>) -> CompiledEffectNode {
