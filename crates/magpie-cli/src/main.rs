@@ -251,9 +251,37 @@ async fn scale(args: ScaleArgs) -> Result<()> {
 
     let stream_size = session.stream.size;
     validate_capture_region(stream_size, capture.crop)?;
-    let (source_size, source_origin) =
-        capture_source_region(stream_size, capture.crop, args.input_size);
-    let graph_input_size = EffectGraphSize::new(source_size.0, source_size.1);
+    let (_, source_origin) = capture_source_region(stream_size, capture.crop, args.input_size);
+
+    let gst = GStreamerPipeWireConfig {
+        pipewire_fd: session.pipewire_fd,
+        stream: session.stream.clone(),
+        prefer_dmabuf: true,
+        fps_limit: capture.fps_limit,
+        crop: capture.crop,
+    };
+    println!(
+        "GStreamer pipeline: {}",
+        gst.appsink_pipeline_description()?
+    );
+
+    if args.capture_smoke_frames > 0 {
+        run_capture_smoke(
+            GStreamerPipeWireCapture::new(gst),
+            args.capture_smoke_frames,
+            Duration::from_millis(args.capture_timeout_ms),
+        )?;
+        return Ok(());
+    }
+
+    let (capture, first_frame) = start_capture_with_first_frame(
+        GStreamerPipeWireCapture::new(gst),
+        Duration::from_millis(args.capture_timeout_ms),
+    )?;
+    println!("  first frame: {}", format_frame(&first_frame));
+
+    let source_size = (first_frame.width, first_frame.height);
+    let graph_input_size = EffectGraphSize::new(first_frame.width, first_frame.height);
     let graph = build_effect_graph(&library, &effects, graph_input_size, args.target_size)?;
     print_scaling_plan("captured", graph_input_size, &graph);
     let presenter_filter = presenter_filter_for_graph(&graph);
@@ -279,38 +307,18 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         None
     };
 
-    let gst = GStreamerPipeWireConfig {
-        pipewire_fd: session.pipewire_fd,
-        stream: session.stream,
-        prefer_dmabuf: true,
-        fps_limit: capture.fps_limit,
-        crop: capture.crop,
-    };
-    println!(
-        "GStreamer pipeline: {}",
-        gst.appsink_pipeline_description()?
-    );
-
-    if args.capture_smoke_frames > 0 {
-        run_capture_smoke(
-            GStreamerPipeWireCapture::new(gst),
-            args.capture_smoke_frames,
-            Duration::from_millis(args.capture_timeout_ms),
-        )?;
-    } else {
-        run_presenter(
-            GStreamerPipeWireCapture::new(gst),
-            if let Some(compiled_graph) = compiled_graph {
-                PresenterOptions::new("Magpie Linux", graph.final_size)
-                    .with_filter(presenter_filter)
-                    .with_effect_graph(compiled_graph)
-            } else {
-                PresenterOptions::new("Magpie Linux", graph.final_size)
-                    .with_filter(presenter_filter)
-            },
-            input_tx,
-        )?;
-    }
+    run_presenter(
+        capture,
+        Some(first_frame),
+        if let Some(compiled_graph) = compiled_graph {
+            PresenterOptions::new("Magpie Linux", graph.final_size)
+                .with_filter(presenter_filter)
+                .with_effect_graph(compiled_graph)
+        } else {
+            PresenterOptions::new("Magpie Linux", graph.final_size).with_filter(presenter_filter)
+        },
+        input_tx,
+    )?;
     Ok(())
 }
 
@@ -740,21 +748,49 @@ fn run_capture_smoke(
     Ok(())
 }
 
+fn start_capture_with_first_frame(
+    mut capture: GStreamerPipeWireCapture,
+    timeout: Duration,
+) -> Result<(GStreamerPipeWireCapture, CapturedFrame)> {
+    capture.start().context("starting GStreamer capture")?;
+    let first_frame = wait_for_captured_frame(&mut capture, timeout)?;
+    Ok((capture, first_frame))
+}
+
+fn wait_for_captured_frame(
+    capture: &mut GStreamerPipeWireCapture,
+    timeout: Duration,
+) -> Result<CapturedFrame> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(frame) = capture.next_frame().context("pulling captured frame")? {
+            return Ok(frame);
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+    bail!("captured no frames before timeout");
+}
+
 fn run_presenter(
     mut capture: GStreamerPipeWireCapture,
+    mut first_frame: Option<CapturedFrame>,
     options: PresenterOptions,
     input_tx: Option<mpsc::UnboundedSender<PresenterInputEvent>>,
 ) -> Result<()> {
-    capture.start().context("starting GStreamer capture")?;
     run_cpu_frame_presenter_with_input(
         options,
-        move || match capture.next_frame() {
-            Ok(Some(frame)) => captured_frame_to_cpu(frame).map(Some),
-            Ok(None) => {
-                thread::sleep(Duration::from_millis(4));
-                Ok(None)
+        move || {
+            if let Some(frame) = first_frame.take() {
+                return captured_frame_to_cpu(frame).map(Some);
             }
-            Err(err) => Err(err.to_string()),
+            match capture.next_frame() {
+                Ok(Some(frame)) => captured_frame_to_cpu(frame).map(Some),
+                Ok(None) => {
+                    thread::sleep(Duration::from_millis(4));
+                    Ok(None)
+                }
+                Err(err) => Err(err.to_string()),
+            }
         },
         move |event| {
             if let Some(input_tx) = &input_tx {
