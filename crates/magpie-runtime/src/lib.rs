@@ -40,6 +40,27 @@ pub struct ScaleSessionRequest {
 }
 
 #[derive(Debug, Clone)]
+pub struct ScalePlanRequest {
+    pub effects: Vec<EffectOption>,
+    pub library: EffectLibrary,
+    pub input_size: EffectGraphSize,
+    pub target_size: EffectGraphSize,
+    pub dxc: PathBuf,
+    pub compile_effects: bool,
+    pub validate_pipelines: bool,
+}
+
+#[derive(Debug)]
+pub struct ScalePlan {
+    pub graph: EffectGraph,
+    pub summary: ScalingPlanSummary,
+    pub presenter_filter: PresenterFilter,
+    pub compiled_graph: Option<CompiledEffectGraph>,
+    pub compiled_summary: Option<CompiledGraphSummary>,
+    pub pipeline_validation: Option<PipelineValidationSummary>,
+}
+
+#[derive(Debug, Clone)]
 pub enum ScaleSessionMode {
     Present,
     CaptureFrame,
@@ -144,6 +165,44 @@ pub async fn run_scale_session(
     run_scale_session_with_portal(request, &portal, &mut events).await
 }
 
+pub fn plan_scale_effects(request: &ScalePlanRequest) -> Result<ScalePlan> {
+    let graph = build_effect_graph(
+        &request.library,
+        &request.effects,
+        request.input_size,
+        request.target_size,
+    )?;
+    let summary = scaling_plan_summary(request.input_size, &graph);
+    let presenter_filter = presenter_filter_for_graph(&graph);
+
+    let should_compile = request.compile_effects || request.validate_pipelines;
+    let compiled_graph = if should_compile {
+        let compiler = effect_graph_compiler(&request.library, &request.dxc)?;
+        Some(compile_graph_with_compiler(&compiler, &graph)?)
+    } else {
+        None
+    };
+    let compiled_summary = compiled_graph
+        .as_ref()
+        .map(|graph| compiled_graph_summary("compiled graph", graph));
+    let pipeline_validation = if request.validate_pipelines {
+        Some(validate_compiled_graph(compiled_graph.as_ref().expect(
+            "compiled graph is present when validation is requested",
+        ))?)
+    } else {
+        None
+    };
+
+    Ok(ScalePlan {
+        graph,
+        summary,
+        presenter_filter,
+        compiled_graph,
+        compiled_summary,
+        pipeline_validation,
+    })
+}
+
 pub async fn run_scale_session_with_portal<P>(
     request: ScaleSessionRequest,
     portal: &P,
@@ -235,7 +294,7 @@ async fn run_present_session(
     let presenter_filter = presenter_filter_for_graph(&graph);
     events(ScaleSessionEvent::PresenterFilter(presenter_filter))?;
 
-    let graph_compiler = effect_graph_compiler(&request)?;
+    let graph_compiler = effect_graph_compiler(&request.library, &request.dxc)?;
     let compiled_graph = compile_graph_with_compiler(&graph_compiler, &graph)?;
     events(ScaleSessionEvent::CompiledGraph(compiled_graph_summary(
         "compiled graph",
@@ -300,9 +359,9 @@ fn build_effect_graph(
     .map_err(Into::into)
 }
 
-fn effect_graph_compiler(request: &ScaleSessionRequest) -> Result<DxcCompiler> {
-    Ok(DxcCompiler::new(request.dxc.clone())
-        .with_include_dirs(collect_include_dirs(request.library.effects_dir())?))
+fn effect_graph_compiler(library: &EffectLibrary, dxc: &std::path::Path) -> Result<DxcCompiler> {
+    Ok(DxcCompiler::new(dxc.to_path_buf())
+        .with_include_dirs(collect_include_dirs(library.effects_dir())?))
 }
 
 fn collect_include_dirs(root: &std::path::Path) -> Result<Vec<PathBuf>> {
@@ -919,6 +978,33 @@ mod tests {
     fn validates_crop_against_known_stream_size() {
         assert!(validate_capture_region(Some((800, 600)), Some([10, 10, 100, 100])).is_ok());
         assert!(validate_capture_region(Some((800, 600)), Some([700, 500, 200, 200])).is_err());
+    }
+
+    #[test]
+    fn plans_scale_effects_without_compilation() {
+        let request = ScalePlanRequest {
+            effects: vec![EffectOption {
+                scale: (2.0, 2.0),
+                ..EffectOption::new("Nearest")
+            }],
+            library: EffectLibrary::new(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Magpie/src/Effects"),
+            ),
+            input_size: EffectGraphSize::new(320, 180),
+            target_size: EffectGraphSize::new(640, 360),
+            dxc: PathBuf::from("dxc"),
+            compile_effects: false,
+            validate_pipelines: false,
+        };
+
+        let plan = plan_scale_effects(&request).expect("scale plan should build");
+
+        assert_eq!(plan.summary.input_size, EffectGraphSize::new(320, 180));
+        assert_eq!(plan.summary.nodes.len(), 1);
+        assert_eq!(plan.summary.nodes[0].name, "Nearest");
+        assert_eq!(plan.presenter_filter, PresenterFilter::Nearest);
+        assert!(plan.compiled_graph.is_none());
+        assert!(plan.pipeline_validation.is_none());
     }
 
     #[test]
