@@ -866,7 +866,9 @@ fn captured_frame_to_cpu(frame: CapturedFrame) -> std::result::Result<CpuFrame, 
         PixelFormat::Bgra8 => CpuFrameFormat::Bgra8,
     };
     let FrameData::Cpu(data) = frame.data else {
-        return Err("DMABuf direct presenter import is not implemented yet".to_string());
+        return Err(
+            "captured frame is DMABuf-backed; direct wgpu import is not implemented yet. Re-run with --no-dmabuf to force CPU upload fallback.".to_string(),
+        );
     };
     Ok(CpuFrame {
         width: frame.width,
@@ -1062,6 +1064,48 @@ mod tests {
             CapturedFrameSummary::from(&frame).to_string(),
             "2x1 RGBA8 stride=8 cpu=8 bytes pts=16ms"
         );
+    }
+
+    #[test]
+    fn converts_cpu_captured_frames_for_presenter_upload() {
+        let frame = CapturedFrame {
+            width: 2,
+            height: 1,
+            format: PixelFormat::Bgra8,
+            stride: 8,
+            pts: None,
+            data: FrameData::Cpu(vec![1, 2, 3, 4, 5, 6, 7, 8]),
+        };
+
+        let cpu = captured_frame_to_cpu(frame).expect("CPU frame should convert");
+
+        assert_eq!(cpu.width, 2);
+        assert_eq!(cpu.height, 1);
+        assert_eq!(cpu.stride, 8);
+        assert_eq!(cpu.format, CpuFrameFormat::Bgra8);
+        assert_eq!(cpu.data, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn dmabuf_captured_frames_suggest_cpu_fallback_for_presenter() {
+        let frame = CapturedFrame {
+            width: 2,
+            height: 1,
+            format: PixelFormat::Rgba8,
+            stride: 8,
+            pts: None,
+            data: FrameData::DmaBuf {
+                fd: 7,
+                offset: 0,
+                stride: 8,
+                modifier: None,
+            },
+        };
+
+        let err = captured_frame_to_cpu(frame).expect_err("DMABuf frame should not convert");
+
+        assert!(err.contains("DMABuf-backed"));
+        assert!(err.contains("--no-dmabuf"));
     }
 
     #[test]
