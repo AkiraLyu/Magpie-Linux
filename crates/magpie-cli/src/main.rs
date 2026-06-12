@@ -5,8 +5,8 @@ use magpie_capture::{
     PixelFormat,
 };
 use magpie_core::{
-    Config, EffectGraphSize, EffectLibrary, EffectOption, InputMode, ScalingMode, ScalingType,
-    default_scaling_modes,
+    Config, CursorMode, EffectGraphSize, EffectLibrary, EffectOption, InputMode, ScalingMode,
+    ScalingType, default_scaling_modes,
 };
 use magpie_portal::{
     InputMapper, KeyState, PointerButtonState, PointerPosition, PortalClient, PortalInput,
@@ -94,6 +94,9 @@ struct ScaleArgs {
     /// Crop capture frames as left,top,width,height.
     #[arg(long, value_parser = parse_crop)]
     crop: Option<[u32; 4]>,
+    /// Cursor handling for the portal screencast stream.
+    #[arg(long, value_parser = parse_cursor_mode)]
+    cursor_mode: Option<CursorMode>,
     /// Disable DMABuf caps negotiation and force CPU RGBA capture.
     #[arg(long)]
     no_dmabuf: bool,
@@ -184,6 +187,9 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     if let Some(crop) = args.crop {
         capture.crop = Some(crop);
     }
+    if let Some(cursor_mode) = args.cursor_mode {
+        capture.cursor_mode = cursor_mode;
+    }
     if args.no_dmabuf {
         capture.prefer_dmabuf = false;
     }
@@ -207,6 +213,7 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     if args.stats_interval_ms > 0 {
         println!("  stats interval: {}ms", args.stats_interval_ms);
     }
+    println!("  cursor mode: {:?}", capture.cursor_mode);
     println!(
         "  dmabuf: {}",
         if capture.prefer_dmabuf {
@@ -694,6 +701,15 @@ fn parse_crop(value: &str) -> Result<[u32; 4], String> {
     Ok([left, top, width, height])
 }
 
+fn parse_cursor_mode(value: &str) -> Result<CursorMode, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "hidden" => Ok(CursorMode::Hidden),
+        "embedded" => Ok(CursorMode::Embedded),
+        "metadata" => Ok(CursorMode::Metadata),
+        _ => Err("expected hidden, embedded, or metadata".to_string()),
+    }
+}
+
 fn format_mode(mode: &ScalingMode) -> String {
     let effects = mode
         .effects
@@ -1161,5 +1177,13 @@ mod tests {
     fn stats_interval_zero_disables_reporting() {
         assert_eq!(stats_interval(0), None);
         assert_eq!(stats_interval(250), Some(Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn parses_cursor_modes() {
+        assert_eq!(parse_cursor_mode("hidden").unwrap(), CursorMode::Hidden);
+        assert_eq!(parse_cursor_mode("EMBEDDED").unwrap(), CursorMode::Embedded);
+        assert_eq!(parse_cursor_mode("metadata").unwrap(), CursorMode::Metadata);
+        assert!(parse_cursor_mode("warp").is_err());
     }
 }

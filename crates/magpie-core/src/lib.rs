@@ -3,7 +3,7 @@ pub mod effect;
 pub mod presets;
 pub mod timer;
 
-pub use config::{CaptureOptions, Config, InputMode};
+pub use config::{CaptureOptions, Config, CursorMode, InputMode};
 pub use effect::{
     EffectDesc, EffectError, EffectGraphSize, EffectLibrary, EffectOption, EffectParameterDesc,
     EffectParameterKind, EffectPassDesc, EffectPassStyle, EffectSamplerAddressType,
