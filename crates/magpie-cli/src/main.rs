@@ -94,6 +94,9 @@ struct ScaleArgs {
     /// Crop capture frames as left,top,width,height.
     #[arg(long, value_parser = parse_crop)]
     crop: Option<[u32; 4]>,
+    /// Disable DMABuf caps negotiation and force CPU RGBA capture.
+    #[arg(long)]
+    no_dmabuf: bool,
     /// Start GStreamer and capture this many frames before exiting.
     #[arg(long, default_value_t = 0)]
     capture_smoke_frames: u32,
@@ -181,6 +184,9 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     if let Some(crop) = args.crop {
         capture.crop = Some(crop);
     }
+    if args.no_dmabuf {
+        capture.prefer_dmabuf = false;
+    }
 
     println!("Session configuration");
     println!("  config: {}", config_path.display());
@@ -201,6 +207,14 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     if args.stats_interval_ms > 0 {
         println!("  stats interval: {}ms", args.stats_interval_ms);
     }
+    println!(
+        "  dmabuf: {}",
+        if capture.prefer_dmabuf {
+            "preferred"
+        } else {
+            "disabled"
+        }
+    );
 
     if args.dry_run {
         let graph = build_effect_graph(&library, &effects, args.input_size, args.target_size)?;
@@ -262,7 +276,7 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     let gst = GStreamerPipeWireConfig {
         pipewire_fd: session.pipewire_fd,
         stream: session.stream.clone(),
-        prefer_dmabuf: true,
+        prefer_dmabuf: capture.prefer_dmabuf,
         fps_limit: capture.fps_limit,
         crop: capture.crop,
     };

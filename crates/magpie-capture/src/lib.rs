@@ -270,6 +270,7 @@ fn crop_frame(frame: CapturedFrame, crop: [u32; 4]) -> Result<CapturedFrame, Cap
 #[cfg(test)]
 mod tests {
     use super::*;
+    use magpie_portal::{PortalSourceType, PortalStream};
 
     #[test]
     fn crops_cpu_frames() {
@@ -313,5 +314,41 @@ mod tests {
             crop_frame(frame, [3, 2, 2, 2]),
             Err(CaptureError::InvalidCrop { .. })
         ));
+    }
+
+    #[test]
+    fn pipeline_prefers_dmabuf_when_enabled() {
+        let config = test_config(true);
+
+        let description = config.appsink_pipeline_description().unwrap();
+
+        assert!(description.contains("video/x-raw(memory:DMABuf),format=DMA_DRM"));
+        assert!(description.contains("video/x-raw,format=RGBA"));
+    }
+
+    #[test]
+    fn pipeline_can_disable_dmabuf_caps() {
+        let config = test_config(false);
+
+        let description = config.appsink_pipeline_description().unwrap();
+
+        assert!(!description.contains("memory:DMABuf"));
+        assert!(description.contains("video/x-raw,format=RGBA"));
+    }
+
+    fn test_config(prefer_dmabuf: bool) -> GStreamerPipeWireConfig {
+        GStreamerPipeWireConfig {
+            pipewire_fd: 7,
+            stream: PortalStream {
+                node_id: Some(42),
+                pipewire_serial: None,
+                mapping_id: None,
+                size: Some((640, 360)),
+                source_type: PortalSourceType::Window,
+            },
+            prefer_dmabuf,
+            fps_limit: None,
+            crop: None,
+        }
     }
 }

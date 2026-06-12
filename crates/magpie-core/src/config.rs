@@ -42,6 +42,8 @@ pub struct CaptureOptions {
     pub fps_limit: Option<f32>,
     #[serde(default)]
     pub crop: Option<[u32; 4]>,
+    #[serde(default = "default_prefer_dmabuf")]
+    pub prefer_dmabuf: bool,
 }
 
 impl Default for CaptureOptions {
@@ -51,6 +53,7 @@ impl Default for CaptureOptions {
             restore_token: None,
             fps_limit: None,
             crop: None,
+            prefer_dmabuf: default_prefer_dmabuf(),
         }
     }
 }
@@ -130,5 +133,19 @@ fn default_effects_dir() -> PathBuf {
         workspace_effects
     } else {
         PathBuf::from("/usr/share/magpie-linux/effects")
+    }
+}
+
+fn default_prefer_dmabuf() -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_options_prefer_dmabuf_by_default() {
+        assert!(CaptureOptions::default().prefer_dmabuf);
     }
 }
