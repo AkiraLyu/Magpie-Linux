@@ -76,22 +76,26 @@ pub struct GStreamerPipeWireConfig {
 }
 
 impl GStreamerPipeWireConfig {
-    pub fn target_object(&self) -> Result<String, CaptureError> {
-        self.stream
-            .target_object()
-            .ok_or(CaptureError::MissingTarget)
+    pub fn pipewire_source_selector(&self) -> Result<String, CaptureError> {
+        if let Some(serial) = self.stream.pipewire_serial {
+            return Ok(format!("target-object={serial}"));
+        }
+        if let Some(node_id) = self.stream.node_id {
+            return Ok(format!("path={node_id}"));
+        }
+        Err(CaptureError::MissingTarget)
     }
 
     pub fn appsink_pipeline_description(&self) -> Result<String, CaptureError> {
-        let target = self.target_object()?;
+        let source_selector = self.pipewire_source_selector()?;
         let memory_caps = if self.prefer_dmabuf {
             "video/x-raw(memory:DMABuf),format=DMA_DRM; video/x-raw,format=RGBA"
         } else {
             "video/x-raw,format=RGBA"
         };
         Ok(format!(
-            "pipewiresrc fd={} target-object={} do-timestamp=true ! queue max-size-buffers=2 leaky=downstream ! {} ! videoconvert ! video/x-raw,format=RGBA ! appsink name=frames sync=false max-buffers=2 drop=true",
-            self.pipewire_fd, target, memory_caps
+            "pipewiresrc fd={} {} do-timestamp=true ! queue max-size-buffers=2 leaky=downstream ! {} ! videoconvert ! video/x-raw,format=RGBA ! appsink name=frames sync=false max-buffers=2 drop=true",
+            self.pipewire_fd, source_selector, memory_caps
         ))
     }
 }
@@ -393,8 +397,21 @@ mod tests {
 
         let description = config.appsink_pipeline_description().unwrap();
 
+        assert!(description.contains("path=42"));
+        assert!(!description.contains("target-object=42"));
         assert!(description.contains("video/x-raw(memory:DMABuf),format=DMA_DRM"));
         assert!(description.contains("video/x-raw,format=RGBA"));
+    }
+
+    #[test]
+    fn pipeline_uses_pipewire_serial_when_available() {
+        let mut config = test_config(false);
+        config.stream.pipewire_serial = Some(9001);
+
+        let description = config.appsink_pipeline_description().unwrap();
+
+        assert!(description.contains("target-object=9001"));
+        assert!(!description.contains("path=42"));
     }
 
     #[test]
