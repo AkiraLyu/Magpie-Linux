@@ -8,6 +8,7 @@ use std::{
 };
 use zbus::{
     Connection, Proxy,
+    proxy::SignalStream,
     zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value},
 };
 
@@ -409,13 +410,15 @@ async fn create_remote_desktop_session(
     remote: &Proxy<'_>,
 ) -> Result<OwnedObjectPath, PortalError> {
     let mut options = empty_options();
-    options.insert("handle_token", Value::from(next_token("create_request")));
+    let handle_token = next_token("create_request");
+    let (request_path, mut signals) = prepare_request_response(connection, &handle_token).await?;
+    options.insert("handle_token", Value::from(handle_token));
     options.insert(
         "session_handle_token",
         Value::from(next_token("remote_session")),
     );
     let handle: OwnedObjectPath = remote.call("CreateSession", &(options)).await?;
-    let response = wait_response(connection, &handle).await?;
+    let response = wait_prepared_response(connection, &handle, &request_path, &mut signals).await?;
     let session_handle = value_as::<String>(&response.results, "session_handle")?
         .ok_or(PortalError::MissingSessionHandle)?;
     Ok(ObjectPath::try_from(session_handle.as_str())?.into())
@@ -426,13 +429,15 @@ async fn create_screencast_session(
     screencast: &Proxy<'_>,
 ) -> Result<OwnedObjectPath, PortalError> {
     let mut options = empty_options();
-    options.insert("handle_token", Value::from(next_token("create_request")));
+    let handle_token = next_token("create_request");
+    let (request_path, mut signals) = prepare_request_response(connection, &handle_token).await?;
+    options.insert("handle_token", Value::from(handle_token));
     options.insert(
         "session_handle_token",
         Value::from(next_token("screencast_session")),
     );
     let handle: OwnedObjectPath = screencast.call("CreateSession", &(options)).await?;
-    let response = wait_response(connection, &handle).await?;
+    let response = wait_prepared_response(connection, &handle, &request_path, &mut signals).await?;
     let session_handle = value_as::<String>(&response.results, "session_handle")?
         .ok_or(PortalError::MissingSessionHandle)?;
     Ok(ObjectPath::try_from(session_handle.as_str())?.into())
@@ -446,7 +451,9 @@ async fn select_devices(
     persist_mode: u32,
 ) -> Result<(), PortalError> {
     let mut options = empty_options();
-    options.insert("handle_token", Value::from(next_token("devices_request")));
+    let handle_token = next_token("devices_request");
+    let (request_path, mut signals) = prepare_request_response(connection, &handle_token).await?;
+    options.insert("handle_token", Value::from(handle_token));
     options.insert("types", Value::from(1u32 | 2u32));
     options.insert("persist_mode", Value::from(persist_mode));
     if let Some(restore_token) = restore_token {
@@ -455,7 +462,7 @@ async fn select_devices(
     let handle: OwnedObjectPath = remote
         .call("SelectDevices", &(session_handle.clone(), options))
         .await?;
-    wait_response(connection, &handle).await?;
+    wait_prepared_response(connection, &handle, &request_path, &mut signals).await?;
     Ok(())
 }
 
@@ -466,7 +473,9 @@ async fn select_window_source(
     capture: &CaptureOptions,
 ) -> Result<(), PortalError> {
     let mut options = empty_options();
-    options.insert("handle_token", Value::from(next_token("sources_request")));
+    let handle_token = next_token("sources_request");
+    let (request_path, mut signals) = prepare_request_response(connection, &handle_token).await?;
+    options.insert("handle_token", Value::from(handle_token));
     options.insert("types", Value::from(2u32));
     options.insert("multiple", Value::from(false));
     options.insert(
@@ -479,7 +488,7 @@ async fn select_window_source(
     let handle: OwnedObjectPath = screencast
         .call("SelectSources", &(session_handle.clone(), options))
         .await?;
-    wait_response(connection, &handle).await?;
+    wait_prepared_response(connection, &handle, &request_path, &mut signals).await?;
     Ok(())
 }
 
@@ -490,14 +499,16 @@ async fn start_remote_desktop_session(
     parent_window: &str,
 ) -> Result<PortalStartResponse, PortalError> {
     let mut options = empty_options();
-    options.insert("handle_token", Value::from(next_token("start_request")));
+    let handle_token = next_token("start_request");
+    let (request_path, mut signals) = prepare_request_response(connection, &handle_token).await?;
+    options.insert("handle_token", Value::from(handle_token));
     let handle: OwnedObjectPath = remote
         .call(
             "Start",
             &(session_handle.clone(), parent_window.to_string(), options),
         )
         .await?;
-    let response = wait_response(connection, &handle).await?;
+    let response = wait_prepared_response(connection, &handle, &request_path, &mut signals).await?;
     let streams =
         value_as::<Vec<(u32, HashMap<String, OwnedValue>)>>(&response.results, "streams")?
             .unwrap_or_default()
@@ -518,14 +529,16 @@ async fn start_screencast_session(
     parent_window: &str,
 ) -> Result<PortalStartResponse, PortalError> {
     let mut options = empty_options();
-    options.insert("handle_token", Value::from(next_token("start_request")));
+    let handle_token = next_token("start_request");
+    let (request_path, mut signals) = prepare_request_response(connection, &handle_token).await?;
+    options.insert("handle_token", Value::from(handle_token));
     let handle: OwnedObjectPath = screencast
         .call(
             "Start",
             &(session_handle.clone(), parent_window.to_string(), options),
         )
         .await?;
-    let response = wait_response(connection, &handle).await?;
+    let response = wait_prepared_response(connection, &handle, &request_path, &mut signals).await?;
     let streams =
         value_as::<Vec<(u32, HashMap<String, OwnedValue>)>>(&response.results, "streams")?
             .unwrap_or_default()
@@ -565,6 +578,35 @@ struct RequestResponse {
     results: HashMap<String, OwnedValue>,
 }
 
+async fn prepare_request_response(
+    connection: &Connection,
+    handle_token: &str,
+) -> Result<(OwnedObjectPath, SignalStream<'static>), PortalError> {
+    let request_path = request_path_for_token(connection, handle_token)?;
+    let request = Proxy::new(
+        connection,
+        PORTAL_DESTINATION,
+        request_path.as_str(),
+        REQUEST_IFACE,
+    )
+    .await?;
+    let signals = request.receive_signal("Response").await?;
+    Ok((request_path, signals))
+}
+
+async fn wait_prepared_response(
+    connection: &Connection,
+    handle: &OwnedObjectPath,
+    expected_handle: &OwnedObjectPath,
+    signals: &mut SignalStream<'_>,
+) -> Result<RequestResponse, PortalError> {
+    if handle.as_str() != expected_handle.as_str() {
+        return wait_response(connection, handle).await;
+    }
+
+    response_from_signals(signals).await
+}
+
 async fn wait_response(
     connection: &Connection,
     handle: &OwnedObjectPath,
@@ -577,6 +619,12 @@ async fn wait_response(
     )
     .await?;
     let mut signals = request.receive_signal("Response").await?;
+    response_from_signals(&mut signals).await
+}
+
+async fn response_from_signals(
+    signals: &mut SignalStream<'_>,
+) -> Result<RequestResponse, PortalError> {
     let message = signals
         .next()
         .await
@@ -586,6 +634,25 @@ async fn wait_response(
         return Err(PortalError::RequestDenied(response));
     }
     Ok(RequestResponse { results })
+}
+
+fn request_path_for_token(
+    connection: &Connection,
+    handle_token: &str,
+) -> Result<OwnedObjectPath, PortalError> {
+    let sender = connection
+        .unique_name()
+        .ok_or_else(|| PortalError::Request("D-Bus connection has no unique name".to_string()))?;
+    request_path_for_sender(sender.as_str(), handle_token)
+}
+
+fn request_path_for_sender(
+    sender: &str,
+    handle_token: &str,
+) -> Result<OwnedObjectPath, PortalError> {
+    let sender = sender.trim_start_matches(':').replace('.', "_");
+    let path = format!("{PORTAL_PATH}/request/{sender}/{handle_token}");
+    Ok(ObjectPath::try_from(path.as_str())?.into())
 }
 
 fn stream_from_portal(
@@ -738,6 +805,17 @@ mod tests {
         assert_eq!(selected.source_type, PortalSourceType::Window);
         assert_eq!(selected.node_id, Some(2));
         assert_eq!(selected.target_object().as_deref(), Some("200"));
+    }
+
+    #[test]
+    fn builds_request_path_from_sender_and_token() {
+        let path = request_path_for_sender(":1.234", "magpie_start_request_9")
+            .expect("request path should be valid");
+
+        assert_eq!(
+            path.as_str(),
+            "/org/freedesktop/portal/desktop/request/1_234/magpie_start_request_9"
+        );
     }
 
     fn owned(value: impl Into<Value<'static>>) -> OwnedValue {
