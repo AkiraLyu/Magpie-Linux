@@ -5,7 +5,9 @@ use magpie_core::{
     CaptureOptions, Config, CursorMode, EffectGraphSize, EffectLibrary, EffectOption, InputMode,
     ScalingMode, ScalingType,
 };
-use magpie_render::DxcCompiler;
+use magpie_render::{
+    CpuFrame, CpuFrameFormat, DxcCompiler, render_compiled_effect_graph_to_buffer,
+};
 use magpie_runtime::{
     ScalePlanRequest, ScaleSessionEvent, ScaleSessionMode, ScaleSessionOutcome,
     ScaleSessionRequest, ScalingPlanSummary, plan_scale_effects, run_scale_session,
@@ -29,6 +31,8 @@ struct Cli {
 enum Command {
     /// Start a scaling session or print the session plan.
     Scale(ScaleArgs),
+    /// Render a deterministic test frame through an effect graph without portal capture.
+    RenderSmoke(RenderSmokeArgs),
     /// Inspect MagpieFX effects from the configured effects directory.
     Effects(EffectsArgs),
     /// Parse or compile effects and write a compatibility report.
@@ -111,6 +115,83 @@ struct ScaleArgs {
 }
 
 #[derive(Debug, Args)]
+struct RenderSmokeArgs {
+    /// Use a built-in preset. Defaults to the configured default preset.
+    #[arg(long)]
+    preset: Option<String>,
+    /// Add an effect by MagpieFX name. Can be passed multiple times.
+    #[arg(long = "effect")]
+    effects: Vec<String>,
+    /// Parameter override in effect:param=value or param=value form.
+    #[arg(long = "param")]
+    params: Vec<String>,
+    /// Scaling mode for the last explicitly provided effect.
+    #[arg(long, value_parser = parse_scaling_type)]
+    scaling_type: Option<ScalingType>,
+    /// Scale pair for the last explicitly provided effect, e.g. 2x2 or 1920x1080.
+    #[arg(long, value_parser = parse_pair)]
+    scale: Option<(f32, f32)>,
+    /// Input test image size.
+    #[arg(long, default_value = "320x180", value_parser = parse_size)]
+    input_size: EffectGraphSize,
+    /// Target rendered size.
+    #[arg(long, default_value = "640x360", value_parser = parse_size)]
+    target_size: EffectGraphSize,
+    /// Override the effects directory.
+    #[arg(long)]
+    effects_dir: Option<PathBuf>,
+    /// Path to the dxc executable.
+    #[arg(long, default_value = "dxc")]
+    dxc: PathBuf,
+    /// Optional binary PPM output path.
+    #[arg(long)]
+    output: Option<PathBuf>,
+}
+
+trait EffectSelectionArgs {
+    fn preset(&self) -> Option<&String>;
+    fn effect_names(&self) -> &[String];
+    fn scaling_type(&self) -> Option<ScalingType>;
+    fn scale(&self) -> Option<(f32, f32)>;
+}
+
+impl EffectSelectionArgs for ScaleArgs {
+    fn preset(&self) -> Option<&String> {
+        self.preset.as_ref()
+    }
+
+    fn effect_names(&self) -> &[String] {
+        &self.effects
+    }
+
+    fn scaling_type(&self) -> Option<ScalingType> {
+        self.scaling_type
+    }
+
+    fn scale(&self) -> Option<(f32, f32)> {
+        self.scale
+    }
+}
+
+impl EffectSelectionArgs for RenderSmokeArgs {
+    fn preset(&self) -> Option<&String> {
+        self.preset.as_ref()
+    }
+
+    fn effect_names(&self) -> &[String] {
+        &self.effects
+    }
+
+    fn scaling_type(&self) -> Option<ScalingType> {
+        self.scaling_type
+    }
+
+    fn scale(&self) -> Option<(f32, f32)> {
+        self.scale
+    }
+}
+
+#[derive(Debug, Args)]
 struct EffectsArgs {
     #[command(subcommand)]
     command: EffectsCommand,
@@ -161,6 +242,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Scale(args) => scale(args).await,
+        Command::RenderSmoke(args) => render_smoke(args),
         Command::Effects(args) => effects(args),
         Command::ShaderCheck(args) => shader_check(args),
         Command::InitConfig(args) => init_config(args),
@@ -201,7 +283,7 @@ async fn scale(args: ScaleArgs) -> Result<()> {
 
     println!("Session configuration");
     println!("  config: {}", config_path.display());
-    println!("  effects: {}", library.effects_dir().display());
+    println!("  effects dir: {}", library.effects_dir().display());
     println!(
         "  target: {}x{}",
         args.target_size.width, args.target_size.height
@@ -300,6 +382,91 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         println!("Captured frame written to {}", path.display());
     }
     Ok(())
+}
+
+fn render_smoke(args: RenderSmokeArgs) -> Result<()> {
+    let config = Config::load_or_default(Config::path())?;
+    let effects_dir = args
+        .effects_dir
+        .clone()
+        .unwrap_or(config.effects_dir.clone());
+    let library = EffectLibrary::new(effects_dir);
+    let mut effects = resolve_effects(&args, &config)?;
+    apply_params(&mut effects, &args.params)?;
+
+    println!("Render smoke");
+    println!("  effects dir: {}", library.effects_dir().display());
+    println!(
+        "  input: {}x{}",
+        args.input_size.width, args.input_size.height
+    );
+    println!(
+        "  target: {}x{}",
+        args.target_size.width, args.target_size.height
+    );
+
+    let plan = plan_scale_effects(&ScalePlanRequest {
+        effects,
+        library,
+        input_size: args.input_size,
+        target_size: args.target_size,
+        dxc: args.dxc,
+        compile_effects: true,
+        validate_pipelines: false,
+    })?;
+    print_runtime_scaling_plan("test", &plan.summary);
+    println!("  presenter filter: {:?}", plan.presenter_filter);
+    if let Some(summary) = &plan.compiled_summary {
+        print_compiled_graph_summary(summary);
+    }
+
+    let compiled_graph = plan
+        .compiled_graph
+        .ok_or_else(|| anyhow::anyhow!("render smoke did not compile an effect graph"))?;
+    let frame = test_cpu_frame(args.input_size);
+    let output = render_compiled_effect_graph_to_buffer(compiled_graph, &frame)?;
+    let image = output.to_rgba8()?;
+    println!(
+        "  rendered: {}x{} {:?} readback stride={} rgba stride={}",
+        output.size.width, output.size.height, output.format, output.bytes_per_row, image.stride
+    );
+
+    if let Some(path) = &args.output {
+        fs::write(path, image.to_ppm())
+            .with_context(|| format!("writing render smoke PPM to {}", path.display()))?;
+        println!("Render smoke written to {}", path.display());
+    }
+    Ok(())
+}
+
+fn test_cpu_frame(size: EffectGraphSize) -> CpuFrame {
+    let width = size.width.max(1);
+    let height = size.height.max(1);
+    let stride = width as usize * 4;
+    let mut data = Vec::with_capacity(stride * height as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let r = scale_to_u8(x, width);
+            let g = scale_to_u8(y, height);
+            let checker = (((x / 16) + (y / 16)) % 2) as u8;
+            let b = if checker == 0 { 48 } else { 220 };
+            data.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    CpuFrame {
+        width,
+        height,
+        stride,
+        format: CpuFrameFormat::Rgba8,
+        data,
+    }
+}
+
+fn scale_to_u8(value: u32, extent: u32) -> u8 {
+    if extent <= 1 {
+        return 0;
+    }
+    ((value as f32 / (extent - 1) as f32) * 255.0).round() as u8
 }
 
 fn apply_restore_token_options(
@@ -542,25 +709,25 @@ fn init_config(args: InitConfigArgs) -> Result<()> {
     Ok(())
 }
 
-fn resolve_effects(args: &ScaleArgs, config: &Config) -> Result<Vec<EffectOption>> {
-    if !args.effects.is_empty() {
+fn resolve_effects(args: &impl EffectSelectionArgs, config: &Config) -> Result<Vec<EffectOption>> {
+    if !args.effect_names().is_empty() {
         let mut effects = args
-            .effects
+            .effect_names()
             .iter()
             .map(EffectOption::new)
             .collect::<Vec<_>>();
         if let Some(last) = effects.last_mut() {
-            if let Some(scaling_type) = args.scaling_type {
+            if let Some(scaling_type) = args.scaling_type() {
                 last.scaling_type = scaling_type;
             }
-            if let Some(scale) = args.scale {
+            if let Some(scale) = args.scale() {
                 last.scale = scale;
             }
         }
         return Ok(effects);
     }
 
-    let preset = args.preset.as_ref().unwrap_or(&config.default_preset);
+    let preset = args.preset().unwrap_or(&config.default_preset);
     resolve_scaling_mode(config, preset).ok_or_else(|| anyhow::anyhow!("unknown preset `{preset}`"))
 }
 
@@ -818,6 +985,46 @@ mod tests {
 
         assert_eq!(effects.len(), 1);
         assert_eq!(effects[0].name, "Nearest");
+    }
+
+    #[test]
+    fn render_smoke_args_resolve_effect_overrides() {
+        let config = Config::default();
+        let args = RenderSmokeArgs {
+            preset: None,
+            effects: vec!["Nearest".to_string()],
+            params: Vec::new(),
+            scaling_type: Some(ScalingType::Normal),
+            scale: Some((2.0, 2.0)),
+            input_size: EffectGraphSize::new(2, 2),
+            target_size: EffectGraphSize::new(4, 4),
+            effects_dir: None,
+            dxc: PathBuf::from("dxc"),
+            output: None,
+        };
+
+        let effects = resolve_effects(&args, &config).expect("effects should resolve");
+
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].name, "Nearest");
+        assert_eq!(effects[0].scaling_type, ScalingType::Normal);
+        assert_eq!(effects[0].scale, (2.0, 2.0));
+    }
+
+    #[test]
+    fn builds_deterministic_render_smoke_frame() {
+        let frame = test_cpu_frame(EffectGraphSize::new(2, 2));
+
+        assert_eq!(frame.width, 2);
+        assert_eq!(frame.height, 2);
+        assert_eq!(frame.stride, 8);
+        assert_eq!(frame.format, CpuFrameFormat::Rgba8);
+        assert_eq!(
+            frame.data,
+            vec![
+                0, 0, 48, 255, 255, 0, 48, 255, 0, 255, 48, 255, 255, 255, 48, 255
+            ]
+        );
     }
 
     #[test]
