@@ -78,6 +78,7 @@ pub struct PortalSession {
     pub stream: PortalStream,
     pub restore_token: Option<String>,
     pub input_mode: InputMode,
+    pub connection: Option<Connection>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -191,6 +192,7 @@ impl PortalClient for XdgDesktopPortalClient {
                 stream,
                 restore_token: start.restore_token,
                 input_mode,
+                connection: Some(connection),
             });
         }
 
@@ -224,6 +226,7 @@ impl PortalClient for XdgDesktopPortalClient {
             stream,
             restore_token: start.restore_token,
             input_mode,
+            connection: Some(connection),
         })
     }
 }
@@ -251,7 +254,10 @@ pub struct XdgRemoteDesktopInput {
 
 impl XdgRemoteDesktopInput {
     pub async fn new(session: &PortalSession) -> Result<Self, PortalError> {
-        let connection = Connection::session().await?;
+        let connection = match &session.connection {
+            Some(connection) => connection.clone(),
+            None => Connection::session().await?,
+        };
         Ok(Self {
             connection,
             session_handle: ObjectPath::try_from(session.session_handle.as_str())?.into(),

@@ -1159,6 +1159,7 @@ mod tests {
                 },
                 restore_token: None,
                 input_mode,
+                connection: None,
             })
         }
     }
