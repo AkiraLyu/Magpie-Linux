@@ -586,6 +586,7 @@ struct CaptureStats {
     last_emit: Instant,
     frames: u64,
     last_emit_frames: u64,
+    pts_base: Option<(Duration, Instant)>,
 }
 
 impl CaptureStats {
@@ -597,6 +598,7 @@ impl CaptureStats {
             last_emit: now,
             frames: 0,
             last_emit_frames: 0,
+            pts_base: None,
         }
     }
 
@@ -617,15 +619,49 @@ impl CaptureStats {
             .as_secs_f64()
             .max(f64::EPSILON);
         let avg_fps = self.frames as f64 / total_elapsed;
+        let latency = frame.pts.map(|pts| {
+            let (base_pts, base_instant) = *self.pts_base.get_or_insert((pts, now));
+            let elapsed = now.saturating_duration_since(base_instant);
+            capture_latency_elapsed(base_pts, pts, elapsed)
+        });
         eprintln!(
-            "stats: frames={} fps={:.1} avg={:.1} last={}",
-            self.frames,
-            recent_fps,
-            avg_fps,
-            CapturedFrameSummary::from(frame)
+            "{}",
+            capture_stats_line(self.frames, recent_fps, avg_fps, frame, latency)
         );
         self.last_emit = now;
         self.last_emit_frames = self.frames;
+    }
+}
+
+fn capture_stats_line(
+    frames: u64,
+    recent_fps: f64,
+    avg_fps: f64,
+    frame: &CapturedFrame,
+    latency: Option<Duration>,
+) -> String {
+    let latency = latency
+        .map(|latency| format!(" latency={}ms", latency.as_millis()))
+        .unwrap_or_default();
+    format!(
+        "stats: frames={} fps={:.1} avg={:.1} last={}{}",
+        frames,
+        recent_fps,
+        avg_fps,
+        CapturedFrameSummary::from(frame),
+        latency
+    )
+}
+
+fn capture_latency_elapsed(
+    base_pts: Duration,
+    frame_pts: Duration,
+    elapsed_since_base: Duration,
+) -> Duration {
+    if let Some(expected_elapsed) = frame_pts.checked_sub(base_pts) {
+        elapsed_since_base.saturating_sub(expected_elapsed)
+    } else {
+        elapsed_since_base + (base_pts - frame_pts)
     }
 }
 
@@ -1109,6 +1145,53 @@ mod tests {
         assert_eq!(
             CapturedFrameSummary::from(&frame).to_string(),
             "2x1 RGBA8 stride=8 cpu=8 bytes pts=16ms"
+        );
+    }
+
+    #[test]
+    fn capture_latency_uses_pts_relative_to_first_observed_frame() {
+        assert_eq!(
+            capture_latency_elapsed(
+                Duration::from_millis(100),
+                Duration::from_millis(150),
+                Duration::from_millis(70),
+            ),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            capture_latency_elapsed(
+                Duration::from_millis(100),
+                Duration::from_millis(150),
+                Duration::from_millis(30),
+            ),
+            Duration::ZERO
+        );
+        assert_eq!(
+            capture_latency_elapsed(
+                Duration::from_millis(100),
+                Duration::from_millis(80),
+                Duration::from_millis(30),
+            ),
+            Duration::from_millis(50)
+        );
+    }
+
+    #[test]
+    fn capture_stats_line_includes_latency_when_available() {
+        let frame = CapturedFrame {
+            width: 2,
+            height: 1,
+            format: PixelFormat::Rgba8,
+            stride: 8,
+            pts: Some(Duration::from_millis(16)),
+            data: FrameData::Cpu(vec![0; 8]),
+        };
+
+        let line = capture_stats_line(12, 59.94, 58.1, &frame, Some(Duration::from_millis(7)));
+
+        assert_eq!(
+            line,
+            "stats: frames=12 fps=59.9 avg=58.1 last=2x1 RGBA8 stride=8 cpu=8 bytes pts=16ms latency=7ms"
         );
     }
 
