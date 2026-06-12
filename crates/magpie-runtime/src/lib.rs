@@ -21,7 +21,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::timeout};
 
 #[derive(Debug, Clone)]
 pub struct ScaleSessionRequest {
@@ -33,6 +33,7 @@ pub struct ScaleSessionRequest {
     pub input_size_hint: EffectGraphSize,
     pub dxc: PathBuf,
     pub validate_pipelines: bool,
+    pub portal_timeout: Option<Duration>,
     pub capture_timeout: Duration,
     pub stats_interval: Option<Duration>,
     pub window_title: String,
@@ -214,13 +215,24 @@ pub async fn run_scale_session_with_portal<P>(
 where
     P: PortalClient,
 {
-    let session = start_portal_session_with_input_fallback(
+    let session_future = start_portal_session_with_input_fallback(
         portal,
         &request.capture,
         request.input_mode.clone(),
         events,
-    )
-    .await?;
+    );
+    let session = if let Some(portal_timeout) = request.portal_timeout {
+        timeout(portal_timeout, session_future)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "portal session did not complete within {}ms",
+                    portal_timeout.as_millis()
+                )
+            })??
+    } else {
+        session_future.await?
+    };
     events(ScaleSessionEvent::PortalSession((&session).into()))?;
 
     let stream_size = session.stream.size;

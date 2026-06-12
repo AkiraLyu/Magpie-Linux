@@ -110,6 +110,9 @@ struct ScaleArgs {
     /// Timeout for --capture-smoke-frames.
     #[arg(long, default_value_t = 3000)]
     capture_timeout_ms: u64,
+    /// Timeout for portal window selection/session startup; 0 waits indefinitely.
+    #[arg(long, default_value_t = 0)]
+    portal_timeout_ms: u64,
     /// Print capture frame statistics while the presenter is running; 0 disables stats.
     #[arg(long, default_value_t = 0)]
     stats_interval_ms: u64,
@@ -314,6 +317,9 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     if args.stats_interval_ms > 0 {
         println!("  stats interval: {}ms", args.stats_interval_ms);
     }
+    if args.portal_timeout_ms > 0 {
+        println!("  portal timeout: {}ms", args.portal_timeout_ms);
+    }
     println!("  cursor mode: {:?}", capture.cursor_mode);
     if args.ignore_restore_token {
         println!("  restore token: ignored for this run");
@@ -379,6 +385,7 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         input_size_hint: args.input_size,
         dxc: args.dxc.clone(),
         validate_pipelines: args.validate_pipelines,
+        portal_timeout: timeout_from_millis(args.portal_timeout_ms),
         capture_timeout: Duration::from_millis(args.capture_timeout_ms),
         stats_interval: stats_interval(args.stats_interval_ms),
         window_title: "Magpie Linux".to_string(),
@@ -551,6 +558,10 @@ fn apply_restore_token_options(
 
 fn stats_interval(stats_interval_ms: u64) -> Option<Duration> {
     (stats_interval_ms > 0).then(|| Duration::from_millis(stats_interval_ms))
+}
+
+fn timeout_from_millis(timeout_ms: u64) -> Option<Duration> {
+    (timeout_ms > 0).then(|| Duration::from_millis(timeout_ms))
 }
 
 fn handle_scale_session_event(
@@ -1042,6 +1053,12 @@ mod tests {
     fn stats_interval_zero_disables_reporting() {
         assert_eq!(stats_interval(0), None);
         assert_eq!(stats_interval(250), Some(Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn timeout_zero_waits_indefinitely() {
+        assert_eq!(timeout_from_millis(0), None);
+        assert_eq!(timeout_from_millis(250), Some(Duration::from_millis(250)));
     }
 
     #[test]
