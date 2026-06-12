@@ -1410,6 +1410,7 @@ name = "magpie-runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "magpie-capture",
  "magpie-core",
  "magpie-portal",

@@ -13,3 +13,6 @@ magpie-core = { path = "../magpie-core" }
 magpie-portal = { path = "../magpie-portal" }
 magpie-render = { path = "../magpie-render" }
 tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

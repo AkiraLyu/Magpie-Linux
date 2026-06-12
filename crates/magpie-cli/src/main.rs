@@ -329,6 +329,9 @@ fn handle_scale_session_event(
     config: &mut Config,
 ) -> Result<()> {
     match event {
+        ScaleSessionEvent::InputFallback { reason } => {
+            eprintln!("portal input unavailable ({reason}); retrying with ScreenCast-only capture");
+        }
         ScaleSessionEvent::PortalSession(session) => {
             println!("Portal session");
             println!("  session: {}", session.session_handle);

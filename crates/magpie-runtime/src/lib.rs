@@ -76,6 +76,9 @@ pub enum ScaleSessionOutcome {
 
 #[derive(Debug, Clone)]
 pub enum ScaleSessionEvent {
+    InputFallback {
+        reason: String,
+    },
     PortalSession(PortalSessionSummary),
     GStreamerPipeline(String),
     CaptureFrame {
@@ -211,10 +214,13 @@ pub async fn run_scale_session_with_portal<P>(
 where
     P: PortalClient,
 {
-    let session = portal
-        .start_window_session(&request.capture, request.input_mode.clone())
-        .await
-        .context("starting portal RemoteDesktop/ScreenCast session")?;
+    let session = start_portal_session_with_input_fallback(
+        portal,
+        &request.capture,
+        request.input_mode.clone(),
+        events,
+    )
+    .await?;
     events(ScaleSessionEvent::PortalSession((&session).into()))?;
 
     let stream_size = session.stream.size;
@@ -260,6 +266,38 @@ where
             run_present_session(request, session, gst, source_origin, events).await?;
             Ok(ScaleSessionOutcome::Presented)
         }
+    }
+}
+
+async fn start_portal_session_with_input_fallback<P>(
+    portal: &P,
+    capture: &CaptureOptions,
+    input_mode: InputMode,
+    events: &mut impl FnMut(ScaleSessionEvent) -> Result<()>,
+) -> Result<PortalSession>
+where
+    P: PortalClient,
+{
+    match portal
+        .start_window_session(capture, input_mode.clone())
+        .await
+    {
+        Ok(session) => Ok(session),
+        Err(err) if matches!(input_mode, InputMode::PortalRemoteDesktop) => {
+            let reason = err.to_string();
+            events(ScaleSessionEvent::InputFallback {
+                reason: reason.clone(),
+            })?;
+            portal
+                .start_window_session(capture, InputMode::Disabled)
+                .await
+                .with_context(|| {
+                    format!(
+                        "starting portal ScreenCast-only session after input fallback: {reason}"
+                    )
+                })
+        }
+        Err(err) => Err(err).context("starting portal ScreenCast session"),
     }
 }
 
@@ -961,6 +999,8 @@ fn display_format(format: PixelFormat) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use magpie_portal::PortalError;
 
     #[test]
     fn capture_source_region_uses_crop_size_and_origin() {
@@ -1032,5 +1072,65 @@ mod tests {
             Some(106)
         );
         assert_eq!(presenter_physical_key_to_evdev("KeyA"), None);
+    }
+
+    #[derive(Debug, Default)]
+    struct FallbackPortal {
+        calls: Mutex<Vec<InputMode>>,
+    }
+
+    #[async_trait]
+    impl PortalClient for FallbackPortal {
+        async fn start_window_session(
+            &self,
+            _capture: &CaptureOptions,
+            input_mode: InputMode,
+        ) -> std::result::Result<PortalSession, PortalError> {
+            self.calls.lock().unwrap().push(input_mode.clone());
+            if matches!(input_mode, InputMode::PortalRemoteDesktop) {
+                return Err(PortalError::Request("input denied".to_string()));
+            }
+            Ok(PortalSession {
+                pipewire_fd: -1,
+                session_handle: "/org/freedesktop/portal/desktop/session/test".to_string(),
+                stream: PortalStream {
+                    node_id: Some(42),
+                    pipewire_serial: Some(7),
+                    mapping_id: None,
+                    size: Some((640, 360)),
+                    source_type: PortalSourceType::Window,
+                },
+                restore_token: None,
+                input_mode,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_screencast_only_when_input_session_fails() {
+        let portal = FallbackPortal::default();
+        let mut events = Vec::new();
+
+        let session = start_portal_session_with_input_fallback(
+            &portal,
+            &CaptureOptions::default(),
+            InputMode::PortalRemoteDesktop,
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+        )
+        .await
+        .expect("fallback session should start");
+
+        assert!(matches!(session.input_mode, InputMode::Disabled));
+        let calls = portal.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(matches!(calls[0], InputMode::PortalRemoteDesktop));
+        assert!(matches!(calls[1], InputMode::Disabled));
+        assert!(matches!(
+            &events[..],
+            [ScaleSessionEvent::InputFallback { reason }] if reason.contains("input denied")
+        ));
     }
 }
