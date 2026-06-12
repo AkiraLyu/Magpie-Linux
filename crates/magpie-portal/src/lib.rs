@@ -141,7 +141,7 @@ impl Default for XdgDesktopPortalClient {
     fn default() -> Self {
         Self {
             parent_window: String::new(),
-            persist_mode: 2,
+            persist_mode: 0,
         }
     }
 }
@@ -175,7 +175,7 @@ impl PortalClient for XdgDesktopPortalClient {
 
         if matches!(input_mode, InputMode::Disabled) {
             let session_handle = create_screencast_session(&connection, &screencast).await?;
-            select_window_source(&connection, &screencast, &session_handle, capture).await?;
+            select_window_source(&connection, &screencast, &session_handle, capture, true).await?;
             let start = start_screencast_session(
                 &connection,
                 &screencast,
@@ -214,7 +214,7 @@ impl PortalClient for XdgDesktopPortalClient {
                 }
             }
         }
-        select_window_source(&connection, &screencast, &session_handle, capture).await?;
+        select_window_source(&connection, &screencast, &session_handle, capture, false).await?;
 
         let start = start_remote_desktop_session(
             &connection,
@@ -468,7 +468,9 @@ async fn select_devices(
     let (request_path, mut signals) = prepare_request_response(connection, &handle_token).await?;
     options.insert("handle_token", Value::from(handle_token));
     options.insert("types", Value::from(1u32 | 2u32));
-    options.insert("persist_mode", Value::from(persist_mode));
+    if persist_mode != 0 {
+        options.insert("persist_mode", Value::from(persist_mode));
+    }
     if let Some(restore_token) = restore_token.filter(|_| persist_mode != 0) {
         options.insert("restore_token", Value::from(restore_token.to_string()));
     }
@@ -491,6 +493,7 @@ async fn select_window_source(
     screencast: &Proxy<'_>,
     session_handle: &OwnedObjectPath,
     capture: &CaptureOptions,
+    allow_restore_token: bool,
 ) -> Result<(), PortalError> {
     let mut options = empty_options();
     let handle_token = next_token("sources_request");
@@ -502,7 +505,9 @@ async fn select_window_source(
         "cursor_mode",
         Value::from(cursor_mode_flag(&capture.cursor_mode)),
     );
-    if let Some(restore_token) = &capture.restore_token {
+    if let Some(restore_token) = &capture.restore_token
+        && allow_restore_token
+    {
         options.insert("restore_token", Value::from(restore_token.clone()));
     }
     let handle: OwnedObjectPath = screencast
@@ -851,6 +856,13 @@ mod tests {
         let err = PortalError::Request("permission denied".to_string());
 
         assert!(!should_retry_devices_without_persistence(&err, 2));
+    }
+
+    #[test]
+    fn remote_desktop_client_defaults_to_non_persistent_input() {
+        let client = XdgDesktopPortalClient::default();
+
+        assert_eq!(client.persist_mode, 0);
     }
 
     fn owned(value: impl Into<Value<'static>>) -> OwnedValue {
