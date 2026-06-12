@@ -1290,6 +1290,95 @@ pub struct OffscreenRenderOutput {
     pub data: Vec<u8>,
 }
 
+#[derive(Debug, Clone)]
+pub struct OffscreenRgbaImage {
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub data: Vec<u8>,
+}
+
+impl OffscreenRenderOutput {
+    pub fn to_rgba8(&self) -> Result<OffscreenRgbaImage, RenderError> {
+        let stride = self.size.width as usize * 4;
+        let mut data = Vec::with_capacity(stride * self.size.height as usize);
+        for row in 0..self.size.height as usize {
+            let row_start = row * self.bytes_per_row as usize;
+            let row_end = row_start + self.unpadded_bytes_per_row as usize;
+            let row = self.data.get(row_start..row_end).ok_or_else(|| {
+                RenderError::Readback(format!(
+                    "readback row {row} exceeds buffer size {}",
+                    self.data.len()
+                ))
+            })?;
+            append_row_as_rgba8(self.format, row, self.size.width, &mut data)?;
+        }
+        Ok(OffscreenRgbaImage {
+            width: self.size.width,
+            height: self.size.height,
+            stride,
+            data,
+        })
+    }
+}
+
+impl OffscreenRgbaImage {
+    pub fn to_ppm(&self) -> Vec<u8> {
+        let mut out = format!("P6\n{} {}\n255\n", self.width, self.height).into_bytes();
+        out.reserve(self.width as usize * self.height as usize * 3);
+        for row in 0..self.height as usize {
+            let row_start = row * self.stride;
+            for col in 0..self.width as usize {
+                let pixel = row_start + col * 4;
+                out.extend_from_slice(&self.data[pixel..pixel + 3]);
+            }
+        }
+        out
+    }
+}
+
+fn append_row_as_rgba8(
+    format: wgpu::TextureFormat,
+    row: &[u8],
+    width: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), RenderError> {
+    match format {
+        wgpu::TextureFormat::Rgba32Float => {
+            for pixel in row.chunks_exact(16).take(width as usize) {
+                for channel in 0..4 {
+                    let offset = channel * 4;
+                    let value = f32::from_ne_bytes([
+                        pixel[offset],
+                        pixel[offset + 1],
+                        pixel[offset + 2],
+                        pixel[offset + 3],
+                    ]);
+                    out.push(float_to_unorm8(value));
+                }
+            }
+        }
+        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => {
+            out.extend_from_slice(row);
+        }
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => {
+            for pixel in row.chunks_exact(4).take(width as usize) {
+                out.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+            }
+        }
+        other => {
+            return Err(RenderError::Readback(format!(
+                "texture format {other:?} cannot be converted to RGBA8"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn float_to_unorm8(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
 pub fn render_compiled_effect_graph_to_buffer(
     graph: CompiledEffectGraph,
     frame: &CpuFrame,
@@ -2103,6 +2192,49 @@ mod tests {
         assert_eq!(align_copy_bytes_per_row(16), 256);
         assert_eq!(align_copy_bytes_per_row(256), 256);
         assert_eq!(align_copy_bytes_per_row(257), 512);
+    }
+
+    #[test]
+    fn converts_rgba32float_readback_to_rgba8_image() {
+        let mut row = Vec::new();
+        for value in [0.0f32, 0.5, 1.0, 2.0, -1.0, 0.25, 0.75, 1.0] {
+            row.extend_from_slice(&value.to_ne_bytes());
+        }
+        row.resize(256, 0);
+        let output = OffscreenRenderOutput {
+            size: EffectGraphSize::new(2, 1),
+            format: wgpu::TextureFormat::Rgba32Float,
+            bytes_per_row: 256,
+            unpadded_bytes_per_row: 32,
+            data: row,
+        };
+
+        let image = output.to_rgba8().expect("rgba32float should convert");
+
+        assert_eq!(image.width, 2);
+        assert_eq!(image.height, 1);
+        assert_eq!(image.stride, 8);
+        assert_eq!(image.data, vec![0, 128, 255, 255, 0, 64, 191, 255]);
+        assert_eq!(image.to_ppm(), b"P6\n2 1\n255\n\x00\x80\xff\x00@\xbf");
+    }
+
+    #[test]
+    fn converts_bgra8_readback_to_rgba8_image() {
+        let output = OffscreenRenderOutput {
+            size: EffectGraphSize::new(1, 1),
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            bytes_per_row: 256,
+            unpadded_bytes_per_row: 4,
+            data: {
+                let mut data = vec![3, 2, 1, 255];
+                data.resize(256, 0);
+                data
+            },
+        };
+
+        let image = output.to_rgba8().expect("bgra8 should convert");
+
+        assert_eq!(image.data, vec![1, 2, 3, 255]);
     }
 
     #[test]
