@@ -22,6 +22,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -358,15 +359,21 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         validate_compiled_graph(compiled_graph.as_ref().unwrap())?;
     }
 
+    let input_mapper = Arc::new(Mutex::new(InputMapper {
+        source_size,
+        source_origin,
+        dest_size: (graph.final_size.width, graph.final_size.height),
+    }));
     let input_tx = if matches!(session.input_mode, InputMode::PortalRemoteDesktop) {
         Some(
-            start_input_forwarder(&session, source_size, source_origin, graph.final_size)
+            start_input_forwarder(&session, input_mapper.clone())
                 .await
                 .context("starting portal input forwarder")?,
         )
     } else {
         None
     };
+    let input_mapper = input_tx.as_ref().map(|_| input_mapper);
 
     let mut presenter_options =
         PresenterOptions::new("Magpie Linux", graph.final_size).with_filter(presenter_filter);
@@ -386,6 +393,7 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         Some(first_frame),
         presenter_options,
         input_tx,
+        input_mapper,
         stats_interval(args.stats_interval_ms),
     )?;
     Ok(())
@@ -980,6 +988,7 @@ fn run_presenter(
     mut first_frame: Option<CapturedFrame>,
     options: PresenterOptions,
     input_tx: Option<mpsc::UnboundedSender<PresenterInputEvent>>,
+    input_mapper: Option<SharedInputMapper>,
     stats_interval: Option<Duration>,
 ) -> Result<()> {
     let mut stats = CaptureStats::new(stats_interval);
@@ -987,12 +996,12 @@ fn run_presenter(
         options,
         move || {
             if let Some(frame) = first_frame.take() {
-                stats.record(&frame);
+                record_captured_frame(&mut stats, &input_mapper, &frame)?;
                 return captured_frame_to_cpu(frame).map(Some);
             }
             match capture.next_frame() {
                 Ok(Some(frame)) => {
-                    stats.record(&frame);
+                    record_captured_frame(&mut stats, &input_mapper, &frame)?;
                     captured_frame_to_cpu(frame).map(Some)
                 }
                 Ok(None) => {
@@ -1014,23 +1023,40 @@ fn run_presenter(
     .context("running wgpu presenter")
 }
 
+type SharedInputMapper = Arc<Mutex<InputMapper>>;
+
+fn record_captured_frame(
+    stats: &mut CaptureStats,
+    input_mapper: &Option<SharedInputMapper>,
+    frame: &CapturedFrame,
+) -> std::result::Result<(), String> {
+    stats.record(frame);
+    if let Some(input_mapper) = input_mapper {
+        input_mapper
+            .lock()
+            .map_err(|_| "input mapper lock poisoned".to_string())?
+            .source_size = (frame.width, frame.height);
+    }
+    Ok(())
+}
+
 async fn start_input_forwarder(
     session: &PortalSession,
-    source_size: (u32, u32),
-    source_origin: (u32, u32),
-    dest_size: EffectGraphSize,
+    mapper: SharedInputMapper,
 ) -> Result<mpsc::UnboundedSender<PresenterInputEvent>> {
     let input = XdgRemoteDesktopInput::new(session)
         .await
         .context("connecting to RemoteDesktop input session")?;
-    let mapper = InputMapper {
-        source_size,
-        source_origin,
-        dest_size: (dest_size.width, dest_size.height),
-    };
     let (tx, mut rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
+            let mapper = match mapper.lock() {
+                Ok(mapper) => *mapper,
+                Err(_) => {
+                    eprintln!("input forwarding failed: input mapper lock poisoned");
+                    continue;
+                }
+            };
             if let Err(err) = forward_input_event(&input, &mapper, event).await {
                 eprintln!("input forwarding failed: {err}");
             }
@@ -1346,6 +1372,31 @@ mod tests {
     fn stats_interval_zero_disables_reporting() {
         assert_eq!(stats_interval(0), None);
         assert_eq!(stats_interval(250), Some(Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn captured_frames_update_input_mapper_source_size() {
+        let mapper = Arc::new(Mutex::new(InputMapper {
+            source_size: (320, 180),
+            source_origin: (10, 20),
+            dest_size: (640, 360),
+        }));
+        let frame = CapturedFrame {
+            width: 800,
+            height: 450,
+            format: PixelFormat::Rgba8,
+            stride: 3200,
+            pts: None,
+            data: FrameData::Cpu(Vec::new()),
+        };
+        let mut stats = CaptureStats::new(None);
+
+        record_captured_frame(&mut stats, &Some(mapper.clone()), &frame).unwrap();
+
+        let mapper = mapper.lock().unwrap();
+        assert_eq!(mapper.source_size, (800, 450));
+        assert_eq!(mapper.source_origin, (10, 20));
+        assert_eq!(mapper.dest_size, (640, 360));
     }
 
     #[test]
