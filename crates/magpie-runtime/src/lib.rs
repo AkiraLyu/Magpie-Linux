@@ -80,6 +80,7 @@ pub enum ScaleSessionEvent {
     InputFallback {
         reason: String,
     },
+    InputForwardingEnabled,
     PortalSession(PortalSessionSummary),
     GStreamerPipeline(String),
     CaptureFrame {
@@ -363,11 +364,11 @@ async fn run_present_session(
         dest_size: (graph.final_size.width, graph.final_size.height),
     }));
     let input_tx = if matches!(session.input_mode, InputMode::PortalRemoteDesktop) {
-        Some(
-            start_input_forwarder(&session, input_mapper.clone())
-                .await
-                .context("starting portal input forwarder")?,
-        )
+        let tx = start_input_forwarder(&session, input_mapper.clone())
+            .await
+            .context("starting portal input forwarder")?;
+        events(ScaleSessionEvent::InputForwardingEnabled)?;
+        Some(tx)
     } else {
         None
     };
