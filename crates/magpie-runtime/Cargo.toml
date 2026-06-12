@@ -1,0 +1,15 @@
+[package]
+name = "magpie-runtime"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+magpie-capture = { path = "../magpie-capture" }
+magpie-core = { path = "../magpie-core" }
+magpie-portal = { path = "../magpie-portal" }
+magpie-render = { path = "../magpie-render" }
+tokio.workspace = true

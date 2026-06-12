@@ -4,6 +4,7 @@ members = [
     "crates/magpie-portal",
     "crates/magpie-capture",
     "crates/magpie-render",
+    "crates/magpie-runtime",
     "crates/magpie-cli",
 ]
 resolver = "2"
