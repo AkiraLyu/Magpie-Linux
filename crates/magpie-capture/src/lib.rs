@@ -133,35 +133,31 @@ impl Drop for GStreamerPipeWireCapture {
 
 impl CaptureSource for GStreamerPipeWireCapture {
     fn start(&mut self) -> Result<(), CaptureError> {
-        use gst::prelude::*;
-
         gst::init().map_err(|err| CaptureError::GstInit(err.to_string()))?;
 
-        let description = self.config.appsink_pipeline_description()?;
-        let element = gst::parse::launch(&description)
-            .map_err(|err| CaptureError::Pipeline(err.to_string()))?;
-        let pipeline = element.downcast::<gst::Pipeline>().map_err(|element| {
-            CaptureError::WrongElementType {
-                name: "pipeline",
-                actual: element.type_().name().to_string(),
+        match start_pipeline(&self.config) {
+            Ok((pipeline, appsink)) => {
+                self.appsink = Some(appsink);
+                self.pipeline = Some(pipeline);
+                Ok(())
             }
-        })?;
-        let appsink = pipeline
-            .by_name("frames")
-            .ok_or(CaptureError::MissingElement("frames"))?
-            .downcast::<gst_app::AppSink>()
-            .map_err(|element| CaptureError::WrongElementType {
-                name: "frames",
-                actual: element.type_().name().to_string(),
-            })?;
-
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|err| CaptureError::State(format!("{err:?}")))?;
-
-        self.appsink = Some(appsink);
-        self.pipeline = Some(pipeline);
-        Ok(())
+            Err(primary) if self.config.prefer_dmabuf => {
+                let mut fallback_config = self.config.clone();
+                fallback_config.prefer_dmabuf = false;
+                match start_pipeline(&fallback_config) {
+                    Ok((pipeline, appsink)) => {
+                        self.config = fallback_config;
+                        self.appsink = Some(appsink);
+                        self.pipeline = Some(pipeline);
+                        Ok(())
+                    }
+                    Err(fallback) => Err(CaptureError::Backend(format!(
+                        "DMABuf pipeline failed ({primary}); CPU fallback failed ({fallback})"
+                    ))),
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn next_frame(&mut self) -> Result<Option<CapturedFrame>, CaptureError> {
@@ -185,6 +181,38 @@ impl CaptureSource for GStreamerPipeWireCapture {
         self.last_emit = Some(Instant::now());
         Ok(Some(frame))
     }
+}
+
+fn start_pipeline(
+    config: &GStreamerPipeWireConfig,
+) -> Result<(gst::Pipeline, gst_app::AppSink), CaptureError> {
+    use gst::prelude::*;
+
+    let description = config.appsink_pipeline_description()?;
+    let element =
+        gst::parse::launch(&description).map_err(|err| CaptureError::Pipeline(err.to_string()))?;
+    let pipeline =
+        element
+            .downcast::<gst::Pipeline>()
+            .map_err(|element| CaptureError::WrongElementType {
+                name: "pipeline",
+                actual: element.type_().name().to_string(),
+            })?;
+    let appsink = pipeline
+        .by_name("frames")
+        .ok_or(CaptureError::MissingElement("frames"))?
+        .downcast::<gst_app::AppSink>()
+        .map_err(|element| CaptureError::WrongElementType {
+            name: "frames",
+            actual: element.type_().name().to_string(),
+        })?;
+
+    if let Err(err) = pipeline.set_state(gst::State::Playing) {
+        let _ = pipeline.set_state(gst::State::Null);
+        return Err(CaptureError::State(format!("{err:?}")));
+    }
+
+    Ok((pipeline, appsink))
 }
 
 impl GStreamerPipeWireCapture {
@@ -334,6 +362,29 @@ mod tests {
 
         assert!(!description.contains("memory:DMABuf"));
         assert!(description.contains("video/x-raw,format=RGBA"));
+    }
+
+    #[test]
+    fn dmabuf_start_failure_reports_cpu_fallback_failure() {
+        let mut capture = GStreamerPipeWireCapture::new(GStreamerPipeWireConfig {
+            pipewire_fd: 7,
+            stream: PortalStream {
+                node_id: None,
+                pipewire_serial: None,
+                mapping_id: None,
+                size: Some((640, 360)),
+                source_type: PortalSourceType::Window,
+            },
+            prefer_dmabuf: true,
+            fps_limit: None,
+            crop: None,
+        });
+
+        let err = capture.start().expect_err("missing target should fail");
+
+        assert!(matches!(err, CaptureError::Backend(_)));
+        assert!(err.to_string().contains("DMABuf pipeline failed"));
+        assert!(err.to_string().contains("CPU fallback failed"));
     }
 
     fn test_config(prefer_dmabuf: bool) -> GStreamerPipeWireConfig {
