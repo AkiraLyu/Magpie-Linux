@@ -5,8 +5,8 @@ use magpie_capture::{
     PixelFormat,
 };
 use magpie_core::{
-    Config, CursorMode, EffectGraphSize, EffectLibrary, EffectOption, InputMode, ScalingMode,
-    ScalingType, default_scaling_modes,
+    CaptureOptions, Config, CursorMode, EffectGraphSize, EffectLibrary, EffectOption, InputMode,
+    ScalingMode, ScalingType, default_scaling_modes,
 };
 use magpie_portal::{
     InputMapper, KeyState, PointerButtonState, PointerPosition, PortalClient, PortalInput,
@@ -97,6 +97,12 @@ struct ScaleArgs {
     /// Cursor handling for the portal screencast stream.
     #[arg(long, value_parser = parse_cursor_mode)]
     cursor_mode: Option<CursorMode>,
+    /// Do not send the saved portal restore token for this run.
+    #[arg(long)]
+    ignore_restore_token: bool,
+    /// Remove the saved portal restore token before starting this run.
+    #[arg(long)]
+    clear_restore_token: bool,
     /// Disable DMABuf caps negotiation and force CPU RGBA capture.
     #[arg(long)]
     no_dmabuf: bool,
@@ -190,6 +196,12 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     if let Some(cursor_mode) = args.cursor_mode {
         capture.cursor_mode = cursor_mode;
     }
+    let cleared_restore_token = apply_restore_token_options(
+        &mut config,
+        &mut capture,
+        args.clear_restore_token,
+        args.ignore_restore_token,
+    );
     if args.no_dmabuf {
         capture.prefer_dmabuf = false;
     }
@@ -214,6 +226,15 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         println!("  stats interval: {}ms", args.stats_interval_ms);
     }
     println!("  cursor mode: {:?}", capture.cursor_mode);
+    if args.ignore_restore_token {
+        println!("  restore token: ignored for this run");
+    }
+    if cleared_restore_token {
+        config.save(&config_path).with_context(|| {
+            format!("saving cleared restore token to {}", config_path.display())
+        })?;
+        println!("  restore token: cleared in {}", config_path.display());
+    }
     println!(
         "  dmabuf: {}",
         if capture.prefer_dmabuf {
@@ -456,6 +477,23 @@ fn capture_source_region(
         stream_size.unwrap_or((fallback.width, fallback.height)),
         (0, 0),
     )
+}
+
+fn apply_restore_token_options(
+    config: &mut Config,
+    capture: &mut CaptureOptions,
+    clear_restore_token: bool,
+    ignore_restore_token: bool,
+) -> bool {
+    if clear_restore_token {
+        let cleared = config.capture.restore_token.take().is_some();
+        capture.restore_token = None;
+        return cleared;
+    }
+    if ignore_restore_token {
+        capture.restore_token = None;
+    }
+    false
 }
 
 fn stats_interval(stats_interval_ms: u64) -> Option<Duration> {
@@ -1185,5 +1223,31 @@ mod tests {
         assert_eq!(parse_cursor_mode("EMBEDDED").unwrap(), CursorMode::Embedded);
         assert_eq!(parse_cursor_mode("metadata").unwrap(), CursorMode::Metadata);
         assert!(parse_cursor_mode("warp").is_err());
+    }
+
+    #[test]
+    fn ignore_restore_token_only_changes_runtime_capture() {
+        let mut config = Config::default();
+        config.capture.restore_token = Some("saved".to_string());
+        let mut capture = config.capture.clone();
+
+        let cleared = apply_restore_token_options(&mut config, &mut capture, false, true);
+
+        assert!(!cleared);
+        assert_eq!(config.capture.restore_token.as_deref(), Some("saved"));
+        assert_eq!(capture.restore_token, None);
+    }
+
+    #[test]
+    fn clear_restore_token_updates_config_and_capture() {
+        let mut config = Config::default();
+        config.capture.restore_token = Some("saved".to_string());
+        let mut capture = config.capture.clone();
+
+        let cleared = apply_restore_token_options(&mut config, &mut capture, true, false);
+
+        assert!(cleared);
+        assert_eq!(config.capture.restore_token, None);
+        assert_eq!(capture.restore_token, None);
     }
 }
