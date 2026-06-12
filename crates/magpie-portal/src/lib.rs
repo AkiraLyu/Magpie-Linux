@@ -688,4 +688,59 @@ mod tests {
         assert_eq!((origin.x, origin.y), (10.0, 20.0));
         assert_eq!((end.x, end.y), (109.0, 69.0));
     }
+
+    #[test]
+    fn parses_portal_stream_metadata() {
+        let props = HashMap::from([
+            ("source_type".to_string(), owned(2u32)),
+            ("pipewire-serial".to_string(), owned(99u64)),
+            ("mapping_id".to_string(), owned("window-1".to_string())),
+            ("size".to_string(), owned((1920i32, 1080i32))),
+        ]);
+
+        let stream = stream_from_portal((42, props)).expect("stream should parse");
+
+        assert_eq!(stream.node_id, Some(42));
+        assert_eq!(stream.pipewire_serial, Some(99));
+        assert_eq!(stream.mapping_id.as_deref(), Some("window-1"));
+        assert_eq!(stream.size, Some((1920, 1080)));
+        assert_eq!(stream.source_type, PortalSourceType::Window);
+        assert_eq!(stream.target_object().as_deref(), Some("99"));
+    }
+
+    #[test]
+    fn selects_window_stream_before_other_sources() {
+        let monitor = PortalStream {
+            node_id: Some(1),
+            pipewire_serial: None,
+            mapping_id: None,
+            size: Some((1920, 1080)),
+            source_type: PortalSourceType::Monitor,
+        };
+        let window = PortalStream {
+            node_id: Some(2),
+            pipewire_serial: Some(200),
+            mapping_id: None,
+            size: Some((1280, 720)),
+            source_type: PortalSourceType::Window,
+        };
+        let virtual_source = PortalStream {
+            node_id: Some(3),
+            pipewire_serial: None,
+            mapping_id: None,
+            size: Some((800, 600)),
+            source_type: PortalSourceType::Virtual,
+        };
+
+        let selected =
+            select_preferred_stream(vec![monitor, virtual_source, window]).expect("stream exists");
+
+        assert_eq!(selected.source_type, PortalSourceType::Window);
+        assert_eq!(selected.node_id, Some(2));
+        assert_eq!(selected.target_object().as_deref(), Some("200"));
+    }
+
+    fn owned(value: impl Into<Value<'static>>) -> OwnedValue {
+        OwnedValue::try_from(value.into()).expect("test value should be owned")
+    }
 }
