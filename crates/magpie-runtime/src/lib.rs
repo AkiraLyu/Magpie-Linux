@@ -330,7 +330,7 @@ async fn run_present_session(
         frame: (&first_frame).into(),
     })?;
 
-    let source_size = (first_frame.width, first_frame.height);
+    let frame_source_size = (first_frame.width, first_frame.height);
     let graph_input_size = EffectGraphSize::new(first_frame.width, first_frame.height);
     let graph = build_effect_graph(
         &request.library,
@@ -358,8 +358,12 @@ async fn run_present_session(
         ))?;
     }
 
+    let input_source_size =
+        input_mapper_source_size(session.stream.size, request.capture.crop, frame_source_size);
+    let update_input_source_size =
+        input_mapper_tracks_captured_frames(session.stream.size, request.capture.crop);
     let input_mapper = Arc::new(Mutex::new(InputMapper {
-        source_size,
+        source_size: input_source_size,
         source_origin,
         dest_size: (graph.final_size.width, graph.final_size.height),
     }));
@@ -372,7 +376,10 @@ async fn run_present_session(
     } else {
         None
     };
-    let input_mapper = input_tx.as_ref().map(|_| input_mapper);
+    let input_mapper = input_tx.as_ref().map(|_| RuntimeInputMapper {
+        mapper: input_mapper,
+        update_source_size_from_frames: update_input_source_size,
+    });
 
     let presenter_options = PresenterOptions::new(request.window_title, graph.final_size)
         .with_filter(presenter_filter)
@@ -627,7 +634,7 @@ fn run_presenter(
     mut first_frame: Option<CapturedFrame>,
     options: PresenterOptions,
     input_tx: Option<mpsc::UnboundedSender<PresenterInputEvent>>,
-    input_mapper: Option<SharedInputMapper>,
+    input_mapper: Option<RuntimeInputMapper>,
     stats_interval: Option<Duration>,
 ) -> Result<()> {
     let mut stats = CaptureStats::new(stats_interval);
@@ -664,19 +671,45 @@ fn run_presenter(
 
 type SharedInputMapper = Arc<Mutex<InputMapper>>;
 
+#[derive(Clone)]
+struct RuntimeInputMapper {
+    mapper: SharedInputMapper,
+    update_source_size_from_frames: bool,
+}
+
 fn record_captured_frame(
     stats: &mut CaptureStats,
-    input_mapper: &Option<SharedInputMapper>,
+    input_mapper: &Option<RuntimeInputMapper>,
     frame: &CapturedFrame,
 ) -> std::result::Result<(), String> {
     stats.record(frame);
-    if let Some(input_mapper) = input_mapper {
+    if let Some(input_mapper) = input_mapper
+        && input_mapper.update_source_size_from_frames
+    {
         input_mapper
+            .mapper
             .lock()
             .map_err(|_| "input mapper lock poisoned".to_string())?
             .source_size = (frame.width, frame.height);
     }
     Ok(())
+}
+
+fn input_mapper_source_size(
+    stream_size: Option<(u32, u32)>,
+    crop: Option<[u32; 4]>,
+    captured_frame_size: (u32, u32),
+) -> (u32, u32) {
+    crop.map(|[_, _, width, height]| (width, height))
+        .or(stream_size)
+        .unwrap_or(captured_frame_size)
+}
+
+fn input_mapper_tracks_captured_frames(
+    stream_size: Option<(u32, u32)>,
+    crop: Option<[u32; 4]>,
+) -> bool {
+    stream_size.is_none() && crop.is_none()
 }
 
 async fn start_input_forwarder(
@@ -1129,6 +1162,35 @@ mod tests {
             Some(106)
         );
         assert_eq!(presenter_physical_key_to_evdev("KeyA"), None);
+    }
+
+    #[test]
+    fn input_mapping_prefers_stream_logical_size_over_frame_pixels() {
+        assert_eq!(
+            input_mapper_source_size(Some((1536, 864)), None, (1920, 1080)),
+            (1536, 864)
+        );
+        assert!(!input_mapper_tracks_captured_frames(
+            Some((1536, 864)),
+            None
+        ));
+    }
+
+    #[test]
+    fn input_mapping_tracks_frames_only_when_stream_size_is_unknown() {
+        assert_eq!(
+            input_mapper_source_size(None, None, (1280, 720)),
+            (1280, 720)
+        );
+        assert!(input_mapper_tracks_captured_frames(None, None));
+        assert_eq!(
+            input_mapper_source_size(None, Some([10, 20, 400, 300]), (1280, 720)),
+            (400, 300)
+        );
+        assert!(!input_mapper_tracks_captured_frames(
+            None,
+            Some([10, 20, 400, 300])
+        ));
     }
 
     #[derive(Debug, Default)]
