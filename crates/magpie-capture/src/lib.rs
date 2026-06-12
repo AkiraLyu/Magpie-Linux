@@ -174,7 +174,17 @@ impl CaptureSource for GStreamerPipeWireCapture {
             return Ok(None);
         };
 
-        let mut frame = sample_to_frame(&sample)?;
+        let mut frame = match sample_to_frame(&sample) {
+            Ok(frame) => frame,
+            Err(err)
+                if self.config.prefer_dmabuf
+                    && should_restart_cpu_fallback_after_frame_error(&err) =>
+            {
+                self.restart_with_cpu_fallback(&err)?;
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
         if let Some(crop) = self.config.crop {
             frame = crop_frame(frame, crop)?;
         }
@@ -223,6 +233,28 @@ impl GStreamerPipeWireCapture {
         }
         Some(Duration::from_secs_f64(1.0 / fps as f64))
     }
+
+    fn restart_with_cpu_fallback(&mut self, primary: &CaptureError) -> Result<(), CaptureError> {
+        if let Some(pipeline) = self.pipeline.take() {
+            let _ = pipeline.set_state(gst::State::Null);
+        }
+        self.appsink = None;
+
+        let mut fallback_config = self.config.clone();
+        fallback_config.prefer_dmabuf = false;
+        match start_pipeline(&fallback_config) {
+            Ok((pipeline, appsink)) => {
+                self.config = fallback_config;
+                self.appsink = Some(appsink);
+                self.pipeline = Some(pipeline);
+                self.last_emit = None;
+                Ok(())
+            }
+            Err(fallback) => Err(CaptureError::Backend(format!(
+                "DMABuf frame failed ({primary}); CPU fallback failed ({fallback})"
+            ))),
+        }
+    }
 }
 
 fn sample_to_frame(sample: &gst::Sample) -> Result<CapturedFrame, CaptureError> {
@@ -252,6 +284,17 @@ fn sample_to_frame(sample: &gst::Sample) -> Result<CapturedFrame, CaptureError> 
         pts: buffer.pts().map(|pts| Duration::from_nanos(pts.nseconds())),
         data: FrameData::Cpu(data),
     })
+}
+
+fn should_restart_cpu_fallback_after_frame_error(err: &CaptureError) -> bool {
+    match err {
+        CaptureError::UnsupportedFormat(format) => {
+            let format = format.to_ascii_lowercase();
+            format.contains("dma") || format.contains("drm")
+        }
+        CaptureError::BufferMap(_) => true,
+        _ => false,
+    }
 }
 
 fn crop_frame(frame: CapturedFrame, crop: [u32; 4]) -> Result<CapturedFrame, CaptureError> {
@@ -385,6 +428,25 @@ mod tests {
         assert!(matches!(err, CaptureError::Backend(_)));
         assert!(err.to_string().contains("DMABuf pipeline failed"));
         assert!(err.to_string().contains("CPU fallback failed"));
+    }
+
+    #[test]
+    fn dmabuf_frame_errors_trigger_cpu_fallback() {
+        assert!(should_restart_cpu_fallback_after_frame_error(
+            &CaptureError::UnsupportedFormat("DmaDrm".to_string())
+        ));
+        assert!(should_restart_cpu_fallback_after_frame_error(
+            &CaptureError::UnsupportedFormat("DMA_DRM".to_string())
+        ));
+        assert!(should_restart_cpu_fallback_after_frame_error(
+            &CaptureError::BufferMap("memory is not CPU readable".to_string())
+        ));
+        assert!(!should_restart_cpu_fallback_after_frame_error(
+            &CaptureError::UnsupportedFormat("I420".to_string())
+        ));
+        assert!(!should_restart_cpu_fallback_after_frame_error(
+            &CaptureError::MissingCaps
+        ));
     }
 
     fn test_config(prefer_dmabuf: bool) -> GStreamerPipeWireConfig {
