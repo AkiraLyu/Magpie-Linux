@@ -15,7 +15,7 @@ use magpie_portal::{
 use magpie_render::{
     AppendBicubic, CompiledEffectGraph, CpuFrame, CpuFrameFormat, DxcCompiler, EffectGraph,
     PresenterButtonState, PresenterFilter, PresenterInputEvent, PresenterMouseButton,
-    PresenterOptions, create_compute_pipelines, request_headless_device,
+    PresenterOptions, RenderError, create_compute_pipelines, request_headless_device,
     run_cpu_frame_presenter_with_input,
 };
 use std::{
@@ -347,9 +347,9 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     print_scaling_plan("captured", graph_input_size, &graph);
     let presenter_filter = presenter_filter_for_graph(&graph);
     println!("  presenter filter: {presenter_filter:?}");
-    let compiled_graph = compile_selected_graph(
-        &args,
-        &library,
+    let graph_compiler = effect_graph_compiler(&args, &library)?;
+    let compiled_graph = compile_selected_graph_with_compiler(
+        &graph_compiler,
         &graph,
         args.compile_effects || args.validate_pipelines || args.capture_smoke_frames == 0,
     )?;
@@ -368,16 +368,23 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         None
     };
 
+    let mut presenter_options =
+        PresenterOptions::new("Magpie Linux", graph.final_size).with_filter(presenter_filter);
+    if let Some(compiled_graph) = compiled_graph {
+        presenter_options = presenter_options
+            .with_effect_graph(compiled_graph)
+            .with_effect_graph_builder(runtime_effect_graph_builder(
+                library.clone(),
+                effects.clone(),
+                args.target_size,
+                graph_compiler,
+            ));
+    }
+
     run_presenter(
         capture,
         Some(first_frame),
-        if let Some(compiled_graph) = compiled_graph {
-            PresenterOptions::new("Magpie Linux", graph.final_size)
-                .with_filter(presenter_filter)
-                .with_effect_graph(compiled_graph)
-        } else {
-            PresenterOptions::new("Magpie Linux", graph.final_size).with_filter(presenter_filter)
-        },
+        presenter_options,
         input_tx,
         stats_interval(args.stats_interval_ms),
     )?;
@@ -431,9 +438,37 @@ fn compile_selected_graph(
         return Ok(None);
     }
 
-    let compiler = DxcCompiler::new(args.dxc.clone())
-        .with_include_dirs(collect_include_dirs(library.effects_dir())?);
-    let compiled = compiler.compile_graph(graph)?;
+    let compiler = effect_graph_compiler(args, library)?;
+    compile_selected_graph_with_compiler(&compiler, graph, true)
+}
+
+fn compile_selected_graph_with_compiler(
+    compiler: &DxcCompiler,
+    graph: &EffectGraph,
+    should_compile: bool,
+) -> Result<Option<CompiledEffectGraph>> {
+    if !should_compile {
+        return Ok(None);
+    }
+
+    let compiled = compile_graph_with_compiler(compiler, graph)?;
+    print_compiled_graph_stats("compiled graph", &compiled);
+    Ok(Some(compiled))
+}
+
+fn effect_graph_compiler(args: &ScaleArgs, library: &EffectLibrary) -> Result<DxcCompiler> {
+    Ok(DxcCompiler::new(args.dxc.clone())
+        .with_include_dirs(collect_include_dirs(library.effects_dir())?))
+}
+
+fn compile_graph_with_compiler(
+    compiler: &DxcCompiler,
+    graph: &EffectGraph,
+) -> std::result::Result<CompiledEffectGraph, RenderError> {
+    compiler.compile_graph(graph)
+}
+
+fn print_compiled_graph_stats(label: &str, compiled: &CompiledEffectGraph) {
     let spirv_bytes = compiled
         .nodes
         .iter()
@@ -441,12 +476,34 @@ fn compile_selected_graph(
         .map(|pass| pass.spirv.len())
         .sum::<usize>();
     println!(
-        "  compiled graph: {} nodes, {} passes, {} bytes SPIR-V",
+        "  {label}: {} nodes, {} passes, {} bytes SPIR-V",
         compiled.nodes.len(),
         compiled.pass_count(),
         spirv_bytes
     );
-    Ok(Some(compiled))
+}
+
+fn runtime_effect_graph_builder(
+    library: EffectLibrary,
+    effects: Vec<EffectOption>,
+    target_size: EffectGraphSize,
+    compiler: DxcCompiler,
+) -> impl Fn(EffectGraphSize) -> std::result::Result<CompiledEffectGraph, RenderError>
++ Send
++ Sync
++ 'static {
+    move |input_size| {
+        let graph = EffectGraph::build(
+            &library,
+            &effects,
+            input_size,
+            target_size,
+            AppendBicubic::WindowedFill,
+        )?;
+        let compiled = compile_graph_with_compiler(&compiler, &graph)?;
+        print_compiled_graph_stats("rebuilt graph", &compiled);
+        Ok(compiled)
+    }
 }
 
 fn validate_compiled_graph(compiled_graph: &CompiledEffectGraph) -> Result<()> {
