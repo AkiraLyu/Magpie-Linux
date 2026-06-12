@@ -6,7 +6,8 @@ use magpie_core::{
     ScalingMode, ScalingType,
 };
 use magpie_render::{
-    CpuFrame, CpuFrameFormat, DxcCompiler, render_compiled_effect_graph_to_buffer,
+    CpuFrame, CpuFrameFormat, DxcCompiler, OffscreenRgbaImage,
+    render_compiled_effect_graph_to_buffer,
 };
 use magpie_runtime::{
     ScalePlanRequest, ScaleSessionEvent, ScaleSessionMode, ScaleSessionOutcome,
@@ -146,6 +147,19 @@ struct RenderSmokeArgs {
     /// Optional binary PPM output path.
     #[arg(long)]
     output: Option<PathBuf>,
+    /// Assert the rendered output size, e.g. 1920x1080.
+    #[arg(long, value_parser = parse_size)]
+    expect_size: Option<EffectGraphSize>,
+    /// Assert one rendered pixel as x,y=#rrggbb or x,y=#rrggbbaa. Can be repeated.
+    #[arg(long = "expect-pixel", value_parser = parse_expected_pixel)]
+    expected_pixels: Vec<ExpectedPixel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExpectedPixel {
+    x: u32,
+    y: u32,
+    rgba: [u8; 4],
 }
 
 trait EffectSelectionArgs {
@@ -430,6 +444,10 @@ fn render_smoke(args: RenderSmokeArgs) -> Result<()> {
         "  rendered: {}x{} {:?} readback stride={} rgba stride={}",
         output.size.width, output.size.height, output.format, output.bytes_per_row, image.stride
     );
+    verify_render_smoke_expectations(&image, args.expect_size, &args.expected_pixels)?;
+    if args.expect_size.is_some() || !args.expected_pixels.is_empty() {
+        println!("  expectations: ok");
+    }
 
     if let Some(path) = &args.output {
         fs::write(path, image.to_ppm())
@@ -467,6 +485,51 @@ fn scale_to_u8(value: u32, extent: u32) -> u8 {
         return 0;
     }
     ((value as f32 / (extent - 1) as f32) * 255.0).round() as u8
+}
+
+fn verify_render_smoke_expectations(
+    image: &OffscreenRgbaImage,
+    expected_size: Option<EffectGraphSize>,
+    expected_pixels: &[ExpectedPixel],
+) -> Result<()> {
+    if let Some(size) = expected_size
+        && (image.width != size.width || image.height != size.height)
+    {
+        bail!(
+            "rendered size {}x{} did not match expected {}x{}",
+            image.width,
+            image.height,
+            size.width,
+            size.height
+        );
+    }
+
+    for expected in expected_pixels {
+        if expected.x >= image.width || expected.y >= image.height {
+            bail!(
+                "expected pixel {},{} is outside rendered image {}x{}",
+                expected.x,
+                expected.y,
+                image.width,
+                image.height
+            );
+        }
+        let offset = expected.y as usize * image.stride + expected.x as usize * 4;
+        let actual = image
+            .data
+            .get(offset..offset + 4)
+            .ok_or_else(|| anyhow::anyhow!("rendered image data ended before pixel {offset}"))?;
+        if actual != expected.rgba {
+            bail!(
+                "pixel {},{} was {}, expected {}",
+                expected.x,
+                expected.y,
+                format_rgba(actual),
+                format_rgba(&expected.rgba)
+            );
+        }
+    }
+    Ok(())
 }
 
 fn apply_restore_token_options(
@@ -810,6 +873,48 @@ fn parse_size(value: &str) -> Result<EffectGraphSize, String> {
     ))
 }
 
+fn parse_expected_pixel(value: &str) -> Result<ExpectedPixel, String> {
+    let (position, color) = value
+        .split_once('=')
+        .ok_or_else(|| "expected pixel like x,y=#rrggbb".to_string())?;
+    let (x, y) = position
+        .split_once([',', 'x', 'X'])
+        .ok_or_else(|| "expected pixel position like x,y".to_string())?;
+    Ok(ExpectedPixel {
+        x: x.trim().parse::<u32>().map_err(|err| err.to_string())?,
+        y: y.trim().parse::<u32>().map_err(|err| err.to_string())?,
+        rgba: parse_rgba_hex(color.trim())?,
+    })
+}
+
+fn parse_rgba_hex(value: &str) -> Result<[u8; 4], String> {
+    let hex = value
+        .strip_prefix('#')
+        .or_else(|| value.strip_prefix("0x"))
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
+    if hex.len() != 6 && hex.len() != 8 {
+        return Err("expected color as #rrggbb or #rrggbbaa".to_string());
+    }
+
+    let channel = |start: usize| {
+        u8::from_str_radix(&hex[start..start + 2], 16).map_err(|err| err.to_string())
+    };
+    Ok([
+        channel(0)?,
+        channel(2)?,
+        channel(4)?,
+        if hex.len() == 8 { channel(6)? } else { 255 },
+    ])
+}
+
+fn format_rgba(rgba: &[u8]) -> String {
+    format!(
+        "#{:02x}{:02x}{:02x}{:02x}",
+        rgba[0], rgba[1], rgba[2], rgba[3]
+    )
+}
+
 fn parse_crop(value: &str) -> Result<[u32; 4], String> {
     let parts = value
         .split([',', 'x', 'X'])
@@ -1001,6 +1106,8 @@ mod tests {
             effects_dir: None,
             dxc: PathBuf::from("dxc"),
             output: None,
+            expect_size: None,
+            expected_pixels: Vec::new(),
         };
 
         let effects = resolve_effects(&args, &config).expect("effects should resolve");
@@ -1024,6 +1131,95 @@ mod tests {
             vec![
                 0, 0, 48, 255, 255, 0, 48, 255, 0, 255, 48, 255, 255, 255, 48, 255
             ]
+        );
+    }
+
+    #[test]
+    fn parses_render_smoke_expected_pixels() {
+        assert_eq!(
+            parse_expected_pixel("2,3=#0102ffaa").unwrap(),
+            ExpectedPixel {
+                x: 2,
+                y: 3,
+                rgba: [1, 2, 255, 170]
+            }
+        );
+        assert_eq!(
+            parse_expected_pixel("4x5=102030").unwrap(),
+            ExpectedPixel {
+                x: 4,
+                y: 5,
+                rgba: [16, 32, 48, 255]
+            }
+        );
+        assert!(parse_expected_pixel("4,5=#12345").is_err());
+        assert!(parse_expected_pixel("4=#123456").is_err());
+    }
+
+    #[test]
+    fn verifies_render_smoke_expectations() {
+        let image = OffscreenRgbaImage {
+            width: 2,
+            height: 1,
+            stride: 8,
+            data: vec![1, 2, 3, 255, 4, 5, 6, 128],
+        };
+
+        verify_render_smoke_expectations(
+            &image,
+            Some(EffectGraphSize::new(2, 1)),
+            &[
+                ExpectedPixel {
+                    x: 0,
+                    y: 0,
+                    rgba: [1, 2, 3, 255],
+                },
+                ExpectedPixel {
+                    x: 1,
+                    y: 0,
+                    rgba: [4, 5, 6, 128],
+                },
+            ],
+        )
+        .expect("expectations should match");
+    }
+
+    #[test]
+    fn rejects_render_smoke_expectation_mismatches() {
+        let image = OffscreenRgbaImage {
+            width: 1,
+            height: 1,
+            stride: 4,
+            data: vec![1, 2, 3, 255],
+        };
+
+        assert!(
+            verify_render_smoke_expectations(&image, Some(EffectGraphSize::new(2, 1)), &[])
+                .is_err()
+        );
+        assert!(
+            verify_render_smoke_expectations(
+                &image,
+                None,
+                &[ExpectedPixel {
+                    x: 0,
+                    y: 0,
+                    rgba: [9, 2, 3, 255],
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            verify_render_smoke_expectations(
+                &image,
+                None,
+                &[ExpectedPixel {
+                    x: 1,
+                    y: 0,
+                    rgba: [1, 2, 3, 255],
+                }],
+            )
+            .is_err()
         );
     }
 
