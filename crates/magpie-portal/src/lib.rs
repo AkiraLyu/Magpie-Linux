@@ -198,14 +198,21 @@ impl PortalClient for XdgDesktopPortalClient {
 
         let session_handle = create_remote_desktop_session(&connection, &remote).await?;
         if matches!(input_mode, InputMode::PortalRemoteDesktop) {
-            select_devices(
+            if let Err(err) = select_devices(
                 &connection,
                 &remote,
                 &session_handle,
                 capture.restore_token.as_deref(),
                 self.persist_mode,
             )
-            .await?;
+            .await
+            {
+                if should_retry_devices_without_persistence(&err, self.persist_mode) {
+                    select_devices(&connection, &remote, &session_handle, None, 0).await?;
+                } else {
+                    return Err(err);
+                }
+            }
         }
         select_window_source(&connection, &screencast, &session_handle, capture).await?;
 
@@ -462,7 +469,7 @@ async fn select_devices(
     options.insert("handle_token", Value::from(handle_token));
     options.insert("types", Value::from(1u32 | 2u32));
     options.insert("persist_mode", Value::from(persist_mode));
-    if let Some(restore_token) = restore_token {
+    if let Some(restore_token) = restore_token.filter(|_| persist_mode != 0) {
         options.insert("restore_token", Value::from(restore_token.to_string()));
     }
     let handle: OwnedObjectPath = remote
@@ -470,6 +477,13 @@ async fn select_devices(
         .await?;
     wait_prepared_response(connection, &handle, &request_path, &mut signals).await?;
     Ok(())
+}
+
+fn should_retry_devices_without_persistence(err: &PortalError, persist_mode: u32) -> bool {
+    persist_mode != 0
+        && err
+            .to_string()
+            .contains("Remote desktop sessions cannot persist")
 }
 
 async fn select_window_source(
@@ -822,6 +836,21 @@ mod tests {
             path.as_str(),
             "/org/freedesktop/portal/desktop/request/1_234/magpie_start_request_9"
         );
+    }
+
+    #[test]
+    fn retries_remote_desktop_devices_when_persistence_is_rejected() {
+        let err = PortalError::Request("Remote desktop sessions cannot persist".to_string());
+
+        assert!(should_retry_devices_without_persistence(&err, 2));
+        assert!(!should_retry_devices_without_persistence(&err, 0));
+    }
+
+    #[test]
+    fn does_not_retry_unrelated_device_selection_errors() {
+        let err = PortalError::Request("permission denied".to_string());
+
+        assert!(!should_retry_devices_without_persistence(&err, 2));
     }
 
     fn owned(value: impl Into<Value<'static>>) -> OwnedValue {
