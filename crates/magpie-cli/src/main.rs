@@ -5,13 +5,10 @@ use magpie_core::{
     CaptureOptions, Config, CursorMode, EffectGraphSize, EffectLibrary, EffectOption, InputMode,
     ScalingMode, ScalingType,
 };
-use magpie_render::{
-    AppendBicubic, CompiledEffectGraph, DxcCompiler, EffectGraph, PresenterFilter, RenderError,
-    create_compute_pipelines, request_headless_device,
-};
+use magpie_render::DxcCompiler;
 use magpie_runtime::{
-    ScaleSessionEvent, ScaleSessionMode, ScaleSessionOutcome, ScaleSessionRequest,
-    ScalingPlanSummary, run_scale_session,
+    ScalePlanRequest, ScaleSessionEvent, ScaleSessionMode, ScaleSessionOutcome,
+    ScaleSessionRequest, ScalingPlanSummary, plan_scale_effects, run_scale_session,
 };
 use std::{
     collections::HashMap,
@@ -241,19 +238,22 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     );
 
     if args.dry_run {
-        let graph = build_effect_graph(&library, &effects, args.input_size, args.target_size)?;
-        print_scaling_plan("planned", args.input_size, &graph);
-        let presenter_filter = presenter_filter_for_graph(&graph);
-        println!("  presenter filter: {presenter_filter:?}");
-        let compiled_graph = compile_selected_graph(
-            &args,
-            &library,
-            &graph,
-            args.compile_effects || args.validate_pipelines,
-        )?;
-
-        if args.validate_pipelines {
-            validate_compiled_graph(compiled_graph.as_ref().unwrap())?;
+        let plan = plan_scale_effects(&ScalePlanRequest {
+            effects: effects.clone(),
+            library: library.clone(),
+            input_size: args.input_size,
+            target_size: args.target_size,
+            dxc: args.dxc.clone(),
+            compile_effects: args.compile_effects,
+            validate_pipelines: args.validate_pipelines,
+        })?;
+        print_runtime_scaling_plan("planned", &plan.summary);
+        println!("  presenter filter: {:?}", plan.presenter_filter);
+        if let Some(summary) = plan.compiled_summary {
+            print_compiled_graph_summary(&summary);
+        }
+        if let Some(summary) = plan.pipeline_validation {
+            print_pipeline_validation_summary(&summary);
         }
 
         return Ok(());
@@ -299,109 +299,6 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         write_captured_frame(path, &frame)?;
         println!("Captured frame written to {}", path.display());
     }
-    Ok(())
-}
-
-fn build_effect_graph(
-    library: &EffectLibrary,
-    effects: &[EffectOption],
-    input_size: EffectGraphSize,
-    target_size: EffectGraphSize,
-) -> Result<EffectGraph> {
-    EffectGraph::build(
-        library,
-        effects,
-        input_size,
-        target_size,
-        AppendBicubic::WindowedFill,
-    )
-    .map_err(Into::into)
-}
-
-fn print_scaling_plan(input_label: &str, input_size: EffectGraphSize, graph: &EffectGraph) {
-    println!("Scaling plan");
-    println!(
-        "  input ({input_label}): {}x{}",
-        input_size.width, input_size.height
-    );
-    for (idx, node) in graph.nodes.iter().enumerate() {
-        let suffix = if node.appended { " (auto Bicubic)" } else { "" };
-        println!(
-            "  {}. {}{}: {}x{} -> {}x{}",
-            idx + 1,
-            node.option.name,
-            suffix,
-            node.input_size.width,
-            node.input_size.height,
-            node.output_size.width,
-            node.output_size.height
-        );
-    }
-}
-
-fn compile_selected_graph(
-    args: &ScaleArgs,
-    library: &EffectLibrary,
-    graph: &EffectGraph,
-    should_compile: bool,
-) -> Result<Option<CompiledEffectGraph>> {
-    if !should_compile {
-        return Ok(None);
-    }
-
-    let compiler = effect_graph_compiler(args, library)?;
-    compile_selected_graph_with_compiler(&compiler, graph, true)
-}
-
-fn compile_selected_graph_with_compiler(
-    compiler: &DxcCompiler,
-    graph: &EffectGraph,
-    should_compile: bool,
-) -> Result<Option<CompiledEffectGraph>> {
-    if !should_compile {
-        return Ok(None);
-    }
-
-    let compiled = compile_graph_with_compiler(compiler, graph)?;
-    print_compiled_graph_stats("compiled graph", &compiled);
-    Ok(Some(compiled))
-}
-
-fn effect_graph_compiler(args: &ScaleArgs, library: &EffectLibrary) -> Result<DxcCompiler> {
-    Ok(DxcCompiler::new(args.dxc.clone())
-        .with_include_dirs(collect_include_dirs(library.effects_dir())?))
-}
-
-fn compile_graph_with_compiler(
-    compiler: &DxcCompiler,
-    graph: &EffectGraph,
-) -> std::result::Result<CompiledEffectGraph, RenderError> {
-    compiler.compile_graph(graph)
-}
-
-fn print_compiled_graph_stats(label: &str, compiled: &CompiledEffectGraph) {
-    let spirv_bytes = compiled
-        .nodes
-        .iter()
-        .flat_map(|node| node.passes.iter())
-        .map(|pass| pass.spirv.len())
-        .sum::<usize>();
-    println!(
-        "  {label}: {} nodes, {} passes, {} bytes SPIR-V",
-        compiled.nodes.len(),
-        compiled.pass_count(),
-        spirv_bytes
-    );
-}
-
-fn validate_compiled_graph(compiled_graph: &CompiledEffectGraph) -> Result<()> {
-    let (device, _queue) = request_headless_device()?;
-    let pipelines = create_compute_pipelines(&device, compiled_graph)?;
-    println!(
-        "  validated pipelines: {} nodes, {} passes",
-        pipelines.nodes.len(),
-        pipelines.pass_count()
-    );
     Ok(())
 }
 
@@ -471,19 +368,27 @@ fn handle_scale_session_event(
             println!("  presenter filter: {filter:?}");
         }
         ScaleSessionEvent::CompiledGraph(summary) => {
-            println!(
-                "  {}: {} nodes, {} passes, {} bytes SPIR-V",
-                summary.label, summary.nodes, summary.passes, summary.spirv_bytes
-            );
+            print_compiled_graph_summary(&summary);
         }
         ScaleSessionEvent::ValidatedPipelines(summary) => {
-            println!(
-                "  validated pipelines: {} nodes, {} passes",
-                summary.nodes, summary.passes
-            );
+            print_pipeline_validation_summary(&summary);
         }
     }
     Ok(())
+}
+
+fn print_compiled_graph_summary(summary: &magpie_runtime::CompiledGraphSummary) {
+    println!(
+        "  {}: {} nodes, {} passes, {} bytes SPIR-V",
+        summary.label, summary.nodes, summary.passes, summary.spirv_bytes
+    );
+}
+
+fn print_pipeline_validation_summary(summary: &magpie_runtime::PipelineValidationSummary) {
+    println!(
+        "  validated pipelines: {} nodes, {} passes",
+        summary.nodes, summary.passes
+    );
 }
 
 fn print_runtime_scaling_plan(input_label: &str, plan: &ScalingPlanSummary) {
@@ -796,23 +701,6 @@ fn write_report(path: &Path, compile: bool, rows: &[(String, String, String)]) -
     }
     fs::write(path, text)?;
     Ok(())
-}
-
-fn presenter_filter_for_graph(graph: &EffectGraph) -> PresenterFilter {
-    if graph
-        .nodes
-        .last()
-        .map(|node| node.option.name.eq_ignore_ascii_case("Bicubic"))
-        .unwrap_or(false)
-    {
-        return PresenterFilter::Bicubic;
-    }
-
-    if graph.nodes.len() == 1 && graph.nodes[0].option.name.eq_ignore_ascii_case("Nearest") {
-        return PresenterFilter::Nearest;
-    }
-
-    PresenterFilter::Linear
 }
 
 fn write_captured_frame(path: &Path, frame: &CapturedFrame) -> Result<()> {
