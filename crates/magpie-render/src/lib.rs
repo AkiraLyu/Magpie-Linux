@@ -186,6 +186,10 @@ impl CompiledEffectGraph {
     pub fn pass_count(&self) -> usize {
         self.nodes.iter().map(|node| node.passes.len()).sum()
     }
+
+    pub fn input_size(&self) -> Option<EffectGraphSize> {
+        self.nodes.first().map(|node| node.input_size)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -563,6 +567,10 @@ impl EffectGraphExecutor {
         })
     }
 
+    pub fn input_size(&self) -> Option<EffectGraphSize> {
+        self.graph.input_size()
+    }
+
     pub fn dispatch<'a>(
         &'a mut self,
         device: &wgpu::Device,
@@ -623,6 +631,23 @@ fn validate_effect_input_size(
         )));
     }
     Ok(())
+}
+
+fn effect_executor_needs_rebuild(
+    executor: Option<&EffectGraphExecutor>,
+    input_size: EffectGraphSize,
+) -> bool {
+    effect_input_size_needs_rebuild(
+        executor.and_then(EffectGraphExecutor::input_size),
+        input_size,
+    )
+}
+
+fn effect_input_size_needs_rebuild(
+    current: Option<EffectGraphSize>,
+    input_size: EffectGraphSize,
+) -> bool {
+    current.map(|current| current != input_size).unwrap_or(true)
 }
 
 struct EffectRuntimeNode {
@@ -1244,13 +1269,17 @@ pub struct CpuFrame {
     pub data: Vec<u8>,
 }
 
-#[derive(Debug, Clone)]
+pub type EffectGraphBuilder =
+    Arc<dyn Fn(EffectGraphSize) -> Result<CompiledEffectGraph, RenderError> + Send + Sync>;
+
+#[derive(Clone)]
 pub struct PresenterOptions {
     pub title: String,
     pub width: u32,
     pub height: u32,
     pub filter: PresenterFilter,
     pub effect_graph: Option<CompiledEffectGraph>,
+    pub effect_graph_builder: Option<EffectGraphBuilder>,
 }
 
 impl PresenterOptions {
@@ -1261,6 +1290,7 @@ impl PresenterOptions {
             height: size.height.max(1),
             filter: PresenterFilter::Linear,
             effect_graph: None,
+            effect_graph_builder: None,
         }
     }
 
@@ -1272,6 +1302,33 @@ impl PresenterOptions {
     pub fn with_effect_graph(mut self, graph: CompiledEffectGraph) -> Self {
         self.effect_graph = Some(graph);
         self
+    }
+
+    pub fn with_effect_graph_builder(
+        mut self,
+        builder: impl Fn(EffectGraphSize) -> Result<CompiledEffectGraph, RenderError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.effect_graph_builder = Some(Arc::new(builder));
+        self
+    }
+}
+
+impl std::fmt::Debug for PresenterOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PresenterOptions")
+            .field("title", &self.title)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("filter", &self.filter)
+            .field("effect_graph", &self.effect_graph)
+            .field(
+                "effect_graph_builder",
+                &self.effect_graph_builder.as_ref().map(|_| "<builder>"),
+            )
+            .finish()
     }
 }
 
@@ -1825,6 +1882,37 @@ mod tests {
     }
 
     #[test]
+    fn compiled_graph_reports_input_size() {
+        let graph = test_compiled_graph();
+
+        assert_eq!(graph.input_size(), Some(EffectGraphSize::new(320, 180)));
+    }
+
+    #[test]
+    fn detects_when_effect_input_size_needs_rebuild() {
+        assert!(effect_input_size_needs_rebuild(
+            None,
+            EffectGraphSize::new(320, 180)
+        ));
+        assert!(!effect_input_size_needs_rebuild(
+            Some(EffectGraphSize::new(320, 180)),
+            EffectGraphSize::new(320, 180)
+        ));
+        assert!(effect_input_size_needs_rebuild(
+            Some(EffectGraphSize::new(320, 180)),
+            EffectGraphSize::new(640, 360)
+        ));
+    }
+
+    #[test]
+    fn presenter_options_accept_effect_graph_builder() {
+        let options = PresenterOptions::new("Test", EffectGraphSize::new(640, 360))
+            .with_effect_graph_builder(|_| Ok(test_compiled_graph()));
+
+        assert!(options.effect_graph_builder.is_some());
+    }
+
+    #[test]
     fn loads_source_dds_textures_used_by_effects() {
         let effects_dir = effects_dir();
 
@@ -2325,6 +2413,7 @@ struct WgpuCpuPresenter {
     sampler: wgpu::Sampler,
     filter_buffer: wgpu::Buffer,
     effect_executor: Option<EffectGraphExecutor>,
+    effect_graph_builder: Option<EffectGraphBuilder>,
     uploaded: Option<UploadedFrame>,
 }
 
@@ -2343,7 +2432,8 @@ impl WgpuCpuPresenter {
                 .map_err(|err| RenderError::Window(err.to_string()))?,
         );
 
-        let use_effect_graph = options.effect_graph.is_some();
+        let use_effect_graph =
+            options.effect_graph.is_some() || options.effect_graph_builder.is_some();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: if use_effect_graph {
                 wgpu::Backends::VULKAN
@@ -2512,6 +2602,7 @@ impl WgpuCpuPresenter {
             sampler,
             filter_buffer,
             effect_executor,
+            effect_graph_builder: options.effect_graph_builder.clone(),
             uploaded: None,
         })
     }
@@ -2528,6 +2619,10 @@ impl WgpuCpuPresenter {
     fn render(&mut self, frame: Option<&CpuFrame>) -> Result<(), RenderError> {
         if let Some(frame) = frame {
             self.upload_frame(frame)?;
+        }
+        if let Some(uploaded) = &self.uploaded {
+            let input_size = EffectGraphSize::new(uploaded.width, uploaded.height);
+            self.ensure_effect_executor(input_size)?;
         }
 
         let surface_texture = match self.surface.get_current_texture() {
@@ -2598,6 +2693,18 @@ impl WgpuCpuPresenter {
 
         self.queue.submit([encoder.finish()]);
         surface_texture.present();
+        Ok(())
+    }
+
+    fn ensure_effect_executor(&mut self, input_size: EffectGraphSize) -> Result<(), RenderError> {
+        if !effect_executor_needs_rebuild(self.effect_executor.as_ref(), input_size) {
+            return Ok(());
+        }
+        let Some(builder) = &self.effect_graph_builder else {
+            return Ok(());
+        };
+        let graph = builder(input_size)?;
+        self.effect_executor = Some(EffectGraphExecutor::new(&self.device, &self.queue, graph)?);
         Ok(())
     }
 
