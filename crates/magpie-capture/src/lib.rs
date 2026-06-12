@@ -88,14 +88,14 @@ impl GStreamerPipeWireConfig {
 
     pub fn appsink_pipeline_description(&self) -> Result<String, CaptureError> {
         let source_selector = self.pipewire_source_selector()?;
-        let memory_caps = if self.prefer_dmabuf {
-            "video/x-raw(memory:DMABuf),format=DMA_DRM; video/x-raw,format=RGBA"
+        let pipeline_tail = if self.prefer_dmabuf {
+            "video/x-raw(memory:DMABuf),format=DMA_DRM ! appsink name=frames sync=false max-buffers=2 drop=true"
         } else {
-            "video/x-raw,format=RGBA"
+            "video/x-raw ! videoconvert ! video/x-raw,format=RGBA ! appsink name=frames sync=false max-buffers=2 drop=true"
         };
         Ok(format!(
-            "pipewiresrc fd={} {} do-timestamp=true ! queue max-size-buffers=2 leaky=downstream ! {} ! videoconvert ! video/x-raw,format=RGBA ! appsink name=frames sync=false max-buffers=2 drop=true",
-            self.pipewire_fd, source_selector, memory_caps
+            "pipewiresrc fd={} {} do-timestamp=true ! queue max-size-buffers=2 leaky=downstream ! {}",
+            self.pipewire_fd, source_selector, pipeline_tail
         ))
     }
 }
@@ -400,7 +400,7 @@ mod tests {
         assert!(description.contains("path=42"));
         assert!(!description.contains("target-object=42"));
         assert!(description.contains("video/x-raw(memory:DMABuf),format=DMA_DRM"));
-        assert!(description.contains("video/x-raw,format=RGBA"));
+        assert!(!description.contains("videoconvert"));
     }
 
     #[test]
@@ -421,7 +421,7 @@ mod tests {
         let description = config.appsink_pipeline_description().unwrap();
 
         assert!(!description.contains("memory:DMABuf"));
-        assert!(description.contains("video/x-raw,format=RGBA"));
+        assert!(description.contains("video/x-raw ! videoconvert ! video/x-raw,format=RGBA"));
     }
 
     #[test]
