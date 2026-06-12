@@ -57,6 +57,8 @@ pub enum RenderError {
     InputSink(String),
     #[error("invalid CPU frame: {0}")]
     InvalidFrame(String),
+    #[error("failed to read back rendered texture: {0}")]
+    Readback(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -533,6 +535,7 @@ pub struct EffectGraphExecutor {
 }
 
 pub struct EffectGraphOutput<'a> {
+    pub texture: &'a wgpu::Texture,
     pub view: &'a wgpu::TextureView,
     pub size: EffectGraphSize,
 }
@@ -611,6 +614,7 @@ impl EffectGraphExecutor {
 
         let last = self.nodes.last().expect("checked non-empty graph");
         Ok(EffectGraphOutput {
+            texture: last.texture(1)?,
             view: last.texture_view(1)?,
             size: self.graph.final_size,
         })
@@ -657,7 +661,7 @@ struct EffectRuntimeNode {
 }
 
 struct EffectRuntimeTexture {
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
 }
 
@@ -724,7 +728,7 @@ fn create_source_texture(
     );
     let view = gpu_texture.create_view(&wgpu::TextureViewDescriptor::default());
     Ok(EffectRuntimeTexture {
-        _texture: gpu_texture,
+        texture: gpu_texture,
         view,
     })
 }
@@ -784,7 +788,7 @@ impl EffectRuntimeNode {
             });
             let view = gpu_texture.create_view(&wgpu::TextureViewDescriptor::default());
             textures.push(Some(EffectRuntimeTexture {
-                _texture: gpu_texture,
+                texture: gpu_texture,
                 view,
             }));
         }
@@ -912,6 +916,14 @@ impl EffectRuntimeNode {
             .get(texture_idx)
             .and_then(Option::as_ref)
             .map(|texture| &texture.view)
+            .ok_or_else(|| RenderError::Source(format!("missing runtime texture {texture_idx}")))
+    }
+
+    fn texture(&self, texture_idx: usize) -> Result<&wgpu::Texture, RenderError> {
+        self.textures
+            .get(texture_idx)
+            .and_then(Option::as_ref)
+            .map(|texture| &texture.texture)
             .ok_or_else(|| RenderError::Source(format!("missing runtime texture {texture_idx}")))
     }
 }
@@ -1267,6 +1279,172 @@ pub struct CpuFrame {
     pub stride: usize,
     pub format: CpuFrameFormat,
     pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OffscreenRenderOutput {
+    pub size: EffectGraphSize,
+    pub format: wgpu::TextureFormat,
+    pub bytes_per_row: u32,
+    pub unpadded_bytes_per_row: u32,
+    pub data: Vec<u8>,
+}
+
+pub fn render_compiled_effect_graph_to_buffer(
+    graph: CompiledEffectGraph,
+    frame: &CpuFrame,
+) -> Result<OffscreenRenderOutput, RenderError> {
+    validate_cpu_frame(frame)?;
+    let (device, queue) = request_headless_device()?;
+
+    let input_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("magpie-offscreen-input"),
+        size: wgpu::Extent3d {
+            width: frame.width,
+            height: frame.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: frame.format.texture_format(),
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &input_texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &frame.data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(frame.stride as u32),
+            rows_per_image: Some(frame.height),
+        },
+        wgpu::Extent3d {
+            width: frame.width,
+            height: frame.height,
+            depth_or_array_layers: 1,
+        },
+    );
+
+    let input_view = input_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut executor = EffectGraphExecutor::new(&device, &queue, graph)?;
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("magpie-offscreen-encoder"),
+    });
+    let output = executor.dispatch(
+        &device,
+        &queue,
+        &mut encoder,
+        &input_view,
+        EffectGraphSize::new(frame.width, frame.height),
+    )?;
+    let bytes_per_pixel =
+        texture_format_bytes_per_pixel(output.texture.format()).ok_or_else(|| {
+            RenderError::Readback(format!(
+                "texture format {:?} is not supported for offscreen readback",
+                output.texture.format()
+            ))
+        })?;
+    let unpadded_bytes_per_row = output
+        .size
+        .width
+        .checked_mul(bytes_per_pixel)
+        .ok_or_else(|| RenderError::Readback("output row size overflowed".to_string()))?;
+    let bytes_per_row = align_copy_bytes_per_row(unpadded_bytes_per_row);
+    let output_size = (bytes_per_row as u64)
+        .checked_mul(output.size.height as u64)
+        .ok_or_else(|| RenderError::Readback("output buffer size overflowed".to_string()))?;
+    let output_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("magpie-offscreen-readback"),
+        size: output_size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: output.texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &output_buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(output.size.height),
+            },
+        },
+        wgpu::Extent3d {
+            width: output.size.width,
+            height: output.size.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let output_size = output.size;
+    let output_format = output.texture.format();
+    queue.submit([encoder.finish()]);
+
+    let slice = output_buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    device
+        .poll(wgpu::PollType::Wait)
+        .map_err(|err| RenderError::Readback(err.to_string()))?;
+    rx.recv()
+        .map_err(|err| RenderError::Readback(err.to_string()))?
+        .map_err(|err| RenderError::Readback(format!("{err:?}")))?;
+    let mapped = slice.get_mapped_range();
+    let data = mapped.to_vec();
+    drop(mapped);
+    output_buffer.unmap();
+
+    Ok(OffscreenRenderOutput {
+        size: output_size,
+        format: output_format,
+        bytes_per_row,
+        unpadded_bytes_per_row,
+        data,
+    })
+}
+
+fn texture_format_bytes_per_pixel(format: wgpu::TextureFormat) -> Option<u32> {
+    Some(match format {
+        wgpu::TextureFormat::Rgba32Float => 16,
+        wgpu::TextureFormat::Rgba16Float
+        | wgpu::TextureFormat::Rgba16Unorm
+        | wgpu::TextureFormat::Rgba16Snorm => 8,
+        wgpu::TextureFormat::Rgba8Unorm
+        | wgpu::TextureFormat::Rgba8UnormSrgb
+        | wgpu::TextureFormat::Rgba8Snorm
+        | wgpu::TextureFormat::Bgra8Unorm
+        | wgpu::TextureFormat::Bgra8UnormSrgb
+        | wgpu::TextureFormat::Rgb10a2Unorm
+        | wgpu::TextureFormat::Rg11b10Ufloat
+        | wgpu::TextureFormat::R32Float => 4,
+        wgpu::TextureFormat::Rg32Float => 8,
+        wgpu::TextureFormat::Rg16Float
+        | wgpu::TextureFormat::Rg16Unorm
+        | wgpu::TextureFormat::Rg16Snorm => 4,
+        wgpu::TextureFormat::Rg8Unorm | wgpu::TextureFormat::Rg8Snorm => 2,
+        wgpu::TextureFormat::R16Float
+        | wgpu::TextureFormat::R16Unorm
+        | wgpu::TextureFormat::R16Snorm => 2,
+        wgpu::TextureFormat::R8Unorm | wgpu::TextureFormat::R8Snorm => 1,
+        _ => return None,
+    })
+}
+
+fn align_copy_bytes_per_row(bytes_per_row: u32) -> u32 {
+    const COPY_BYTES_PER_ROW_ALIGNMENT: u32 = 256;
+    bytes_per_row.div_ceil(COPY_BYTES_PER_ROW_ALIGNMENT) * COPY_BYTES_PER_ROW_ALIGNMENT
 }
 
 pub type EffectGraphBuilder =
@@ -1910,6 +2088,21 @@ mod tests {
             .with_effect_graph_builder(|_| Ok(test_compiled_graph()));
 
         assert!(options.effect_graph_builder.is_some());
+    }
+
+    #[test]
+    fn calculates_offscreen_readback_row_layout() {
+        assert_eq!(
+            texture_format_bytes_per_pixel(wgpu::TextureFormat::Rgba32Float),
+            Some(16)
+        );
+        assert_eq!(
+            texture_format_bytes_per_pixel(wgpu::TextureFormat::Rgba8Unorm),
+            Some(4)
+        );
+        assert_eq!(align_copy_bytes_per_row(16), 256);
+        assert_eq!(align_copy_bytes_per_row(256), 256);
+        assert_eq!(align_copy_bytes_per_row(257), 512);
     }
 
     #[test]
