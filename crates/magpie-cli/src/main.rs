@@ -6,7 +6,7 @@ use magpie_capture::{
 };
 use magpie_core::{
     CaptureOptions, Config, CursorMode, EffectGraphSize, EffectLibrary, EffectOption, InputMode,
-    ScalingMode, ScalingType, default_scaling_modes,
+    ScalingMode, ScalingType,
 };
 use magpie_portal::{
     InputMapper, KeyState, PointerButtonState, PointerPosition, PortalClient, PortalInput,
@@ -136,7 +136,7 @@ enum EffectsCommand {
         #[arg(long)]
         effects_dir: Option<PathBuf>,
     },
-    /// List built-in scaling presets.
+    /// List configured scaling presets.
     Presets,
 }
 
@@ -545,8 +545,9 @@ fn effects(args: EffectsArgs) -> Result<()> {
             }
         }
         EffectsCommand::Presets => {
-            for mode in default_scaling_modes() {
-                println!("{}", format_mode(&mode));
+            let config = Config::load_or_default(Config::path())?;
+            for mode in &config.scaling_modes {
+                println!("{}", format_mode(mode));
             }
         }
     }
@@ -645,11 +646,15 @@ fn resolve_effects(args: &ScaleArgs, config: &Config) -> Result<Vec<EffectOption
     }
 
     let preset = args.preset.as_ref().unwrap_or(&config.default_preset);
-    default_scaling_modes()
-        .into_iter()
+    resolve_scaling_mode(config, preset).ok_or_else(|| anyhow::anyhow!("unknown preset `{preset}`"))
+}
+
+fn resolve_scaling_mode(config: &Config, preset: &str) -> Option<Vec<EffectOption>> {
+    config
+        .scaling_modes
+        .iter()
         .find(|mode| mode.name.eq_ignore_ascii_case(preset))
-        .map(|mode| mode.effects)
-        .ok_or_else(|| anyhow::anyhow!("unknown preset `{preset}`"))
+        .map(|mode| mode.effects.clone())
 }
 
 fn apply_params(effects: &mut [EffectOption], params: &[String]) -> Result<()> {
@@ -1249,5 +1254,19 @@ mod tests {
         assert!(cleared);
         assert_eq!(config.capture.restore_token, None);
         assert_eq!(capture.restore_token, None);
+    }
+
+    #[test]
+    fn resolves_custom_scaling_mode_from_config() {
+        let mut config = Config::default();
+        config.scaling_modes = vec![ScalingMode {
+            name: "My Chain".to_string(),
+            effects: vec![EffectOption::new("Nearest")],
+        }];
+
+        let effects = resolve_scaling_mode(&config, "my chain").expect("mode should resolve");
+
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].name, "Nearest");
     }
 }

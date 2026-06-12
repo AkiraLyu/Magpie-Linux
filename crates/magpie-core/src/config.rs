@@ -1,4 +1,4 @@
-use crate::presets::default_scaling_modes;
+use crate::{effect::ScalingMode, presets::default_scaling_modes};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -63,6 +63,8 @@ pub struct Config {
     pub effects_dir: PathBuf,
     #[serde(default = "default_preset_name")]
     pub default_preset: String,
+    #[serde(default = "default_scaling_modes")]
+    pub scaling_modes: Vec<ScalingMode>,
     #[serde(default)]
     pub capture: CaptureOptions,
     #[serde(default)]
@@ -74,6 +76,7 @@ impl Default for Config {
         Self {
             effects_dir: default_effects_dir(),
             default_preset: default_preset_name(),
+            scaling_modes: default_scaling_modes(),
             capture: CaptureOptions::default(),
             input: InputMode::PortalRemoteDesktop,
         }
@@ -147,5 +150,32 @@ mod tests {
     #[test]
     fn capture_options_prefer_dmabuf_by_default() {
         assert!(CaptureOptions::default().prefer_dmabuf);
+    }
+
+    #[test]
+    fn config_includes_default_scaling_modes() {
+        let config = Config::default();
+
+        assert!(config.scaling_modes.iter().any(|mode| mode.name == "FSR"));
+        assert!(
+            config
+                .scaling_modes
+                .iter()
+                .any(|mode| mode.name == config.default_preset)
+        );
+    }
+
+    #[test]
+    fn config_deserialization_defaults_scaling_modes() {
+        let config: Config =
+            toml::from_str("effects_dir = \"/tmp/effects\"\n").expect("config should parse");
+
+        assert!(!config.scaling_modes.is_empty());
+        assert!(
+            config
+                .scaling_modes
+                .iter()
+                .any(|mode| mode.name == "Lanczos")
+        );
     }
 }
