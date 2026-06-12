@@ -109,6 +109,9 @@ struct ScaleArgs {
     /// Start GStreamer and capture this many frames before exiting.
     #[arg(long, default_value_t = 0)]
     capture_smoke_frames: u32,
+    /// Capture one frame to a binary PPM image and exit.
+    #[arg(long)]
+    capture_frame: Option<PathBuf>,
     /// Timeout for --capture-smoke-frames.
     #[arg(long, default_value_t = 3000)]
     capture_timeout_ms: u64,
@@ -312,6 +315,16 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         "GStreamer pipeline: {}",
         gst.appsink_pipeline_description()?
     );
+
+    if let Some(path) = &args.capture_frame {
+        let (_capture, frame) = start_capture_with_first_frame(
+            GStreamerPipeWireCapture::new(gst),
+            Duration::from_millis(args.capture_timeout_ms),
+        )?;
+        write_captured_frame(path, &frame)?;
+        println!("Captured frame written to {}", path.display());
+        return Ok(());
+    }
 
     if args.capture_smoke_frames > 0 {
         run_capture_smoke(
@@ -1138,6 +1151,62 @@ fn presenter_physical_key_to_evdev(physical_key: &str) -> Option<u32> {
     })
 }
 
+fn write_captured_frame(path: &Path, frame: &CapturedFrame) -> Result<()> {
+    let bytes = captured_frame_to_ppm(frame)?;
+    fs::write(path, bytes).with_context(|| format!("writing captured frame to {}", path.display()))
+}
+
+fn captured_frame_to_ppm(frame: &CapturedFrame) -> Result<Vec<u8>> {
+    let FrameData::Cpu(data) = &frame.data else {
+        bail!("captured frame is DMABuf-backed; use --no-dmabuf or CPU fallback to export PPM");
+    };
+    if frame.width == 0 || frame.height == 0 {
+        bail!(
+            "captured frame has invalid size {}x{}",
+            frame.width,
+            frame.height
+        );
+    }
+    let row_pixels = frame.width as usize;
+    let min_stride = row_pixels * 4;
+    if frame.stride < min_stride {
+        bail!(
+            "captured frame stride {} is smaller than required row size {}",
+            frame.stride,
+            min_stride
+        );
+    }
+    let required = frame
+        .stride
+        .saturating_mul(frame.height.saturating_sub(1) as usize)
+        .saturating_add(min_stride);
+    if data.len() < required {
+        bail!(
+            "captured frame has {} bytes, but {} bytes are required",
+            data.len(),
+            required
+        );
+    }
+
+    let mut out = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
+    out.reserve(row_pixels * frame.height as usize * 3);
+    for row in 0..frame.height as usize {
+        let row_start = row * frame.stride;
+        for col in 0..row_pixels {
+            let pixel = row_start + col * 4;
+            match frame.format {
+                PixelFormat::Rgba8 => out.extend_from_slice(&data[pixel..pixel + 3]),
+                PixelFormat::Bgra8 => {
+                    out.push(data[pixel + 2]);
+                    out.push(data[pixel + 1]);
+                    out.push(data[pixel]);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn captured_frame_to_cpu(frame: CapturedFrame) -> Result<CpuFrame, String> {
     let format = match frame.format {
         PixelFormat::Rgba8 => CpuFrameFormat::Rgba8,
@@ -1268,5 +1337,37 @@ mod tests {
 
         assert_eq!(effects.len(), 1);
         assert_eq!(effects[0].name, "Nearest");
+    }
+
+    #[test]
+    fn exports_rgba_cpu_frame_as_ppm() {
+        let frame = CapturedFrame {
+            width: 2,
+            height: 1,
+            format: PixelFormat::Rgba8,
+            stride: 8,
+            pts: None,
+            data: FrameData::Cpu(vec![1, 2, 3, 255, 4, 5, 6, 255]),
+        };
+
+        let ppm = captured_frame_to_ppm(&frame).expect("ppm should export");
+
+        assert_eq!(ppm, b"P6\n2 1\n255\n\x01\x02\x03\x04\x05\x06");
+    }
+
+    #[test]
+    fn exports_bgra_cpu_frame_as_ppm_rgb() {
+        let frame = CapturedFrame {
+            width: 1,
+            height: 1,
+            format: PixelFormat::Bgra8,
+            stride: 4,
+            pts: None,
+            data: FrameData::Cpu(vec![3, 2, 1, 255]),
+        };
+
+        let ppm = captured_frame_to_ppm(&frame).expect("ppm should export");
+
+        assert_eq!(ppm, b"P6\n1 1\n255\n\x01\x02\x03");
     }
 }
