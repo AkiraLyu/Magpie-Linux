@@ -17,5 +17,5 @@ magpie-capture = { path = "../magpie-capture" }
 magpie-core = { path = "../magpie-core" }
 magpie-portal = { path = "../magpie-portal" }
 magpie-render = { path = "../magpie-render" }
+magpie-runtime = { path = "../magpie-runtime" }
 tokio.workspace = true
-

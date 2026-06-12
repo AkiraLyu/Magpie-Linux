@@ -1,32 +1,24 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use magpie_capture::{
-    CaptureSource, CapturedFrame, FrameData, GStreamerPipeWireCapture, GStreamerPipeWireConfig,
-    PixelFormat,
-};
+use magpie_capture::{CapturedFrame, FrameData, PixelFormat};
 use magpie_core::{
     CaptureOptions, Config, CursorMode, EffectGraphSize, EffectLibrary, EffectOption, InputMode,
     ScalingMode, ScalingType,
 };
-use magpie_portal::{
-    InputMapper, KeyState, PointerButtonState, PointerPosition, PortalClient, PortalInput,
-    PortalSession, XdgDesktopPortalClient, XdgRemoteDesktopInput,
-};
 use magpie_render::{
-    AppendBicubic, CompiledEffectGraph, CpuFrame, CpuFrameFormat, DxcCompiler, EffectGraph,
-    PresenterButtonState, PresenterFilter, PresenterInputEvent, PresenterMouseButton,
-    PresenterOptions, RenderError, create_compute_pipelines, request_headless_device,
-    run_cpu_frame_presenter_with_input,
+    AppendBicubic, CompiledEffectGraph, DxcCompiler, EffectGraph, PresenterFilter, RenderError,
+    create_compute_pipelines, request_headless_device,
+};
+use magpie_runtime::{
+    ScaleSessionEvent, ScaleSessionMode, ScaleSessionOutcome, ScaleSessionRequest,
+    ScalingPlanSummary, run_scale_session,
 };
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::sync::mpsc;
 
 #[derive(Debug, Parser)]
 #[command(name = "magpie")]
@@ -273,129 +265,40 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         config.input.clone()
     };
 
-    let portal = XdgDesktopPortalClient::new();
-    let session = portal
-        .start_window_session(&capture, input_mode)
-        .await
-        .context("starting portal RemoteDesktop/ScreenCast session")?;
-    println!("Portal session");
-    println!("  session: {}", session.session_handle);
-    println!(
-        "  stream: node={:?} serial={:?} size={:?} mapping={:?} source={:?}",
-        session.stream.node_id,
-        session.stream.pipewire_serial,
-        session.stream.size,
-        session.stream.mapping_id,
-        session.stream.source_type
-    );
-    if let Some(restore_token) = &session.restore_token
-        && config.capture.restore_token.as_deref() != Some(restore_token.as_str())
-    {
-        config.capture.restore_token = Some(restore_token.clone());
-        config.save(&config_path).with_context(|| {
-            format!(
-                "saving refreshed restore token to {}",
-                config_path.display()
-            )
-        })?;
-        println!("  restore token: refreshed in {}", config_path.display());
-    }
-
-    let stream_size = session.stream.size;
-    validate_capture_region(stream_size, capture.crop)?;
-    let (_, source_origin) = capture_source_region(stream_size, capture.crop, args.input_size);
-
-    let gst = GStreamerPipeWireConfig {
-        pipewire_fd: session.pipewire_fd,
-        stream: session.stream.clone(),
-        prefer_dmabuf: capture.prefer_dmabuf,
-        fps_limit: capture.fps_limit,
-        crop: capture.crop,
+    let mode = if args.capture_frame.is_some() {
+        ScaleSessionMode::CaptureFrame
+    } else if args.capture_smoke_frames > 0 {
+        ScaleSessionMode::CaptureSmoke {
+            frame_count: args.capture_smoke_frames,
+        }
+    } else {
+        ScaleSessionMode::Present
     };
-    println!(
-        "GStreamer pipeline: {}",
-        gst.appsink_pipeline_description()?
-    );
+    let request = ScaleSessionRequest {
+        capture,
+        input_mode,
+        effects: effects.clone(),
+        library: library.clone(),
+        target_size: args.target_size,
+        input_size_hint: args.input_size,
+        dxc: args.dxc.clone(),
+        validate_pipelines: args.validate_pipelines,
+        capture_timeout: Duration::from_millis(args.capture_timeout_ms),
+        stats_interval: stats_interval(args.stats_interval_ms),
+        window_title: "Magpie Linux".to_string(),
+        mode,
+    };
+    let outcome = run_scale_session(request, |event| {
+        handle_scale_session_event(event, &config_path, &mut config)
+    })
+    .await?;
 
-    if let Some(path) = &args.capture_frame {
-        let (_capture, frame) = start_capture_with_first_frame(
-            GStreamerPipeWireCapture::new(gst),
-            Duration::from_millis(args.capture_timeout_ms),
-        )?;
+    if let (Some(path), ScaleSessionOutcome::CapturedFrame(frame)) =
+        (args.capture_frame.as_ref(), outcome)
+    {
         write_captured_frame(path, &frame)?;
         println!("Captured frame written to {}", path.display());
-        return Ok(());
     }
-
-    if args.capture_smoke_frames > 0 {
-        run_capture_smoke(
-            GStreamerPipeWireCapture::new(gst),
-            args.capture_smoke_frames,
-            Duration::from_millis(args.capture_timeout_ms),
-        )?;
-        return Ok(());
-    }
-
-    let (capture, first_frame) = start_capture_with_first_frame(
-        GStreamerPipeWireCapture::new(gst),
-        Duration::from_millis(args.capture_timeout_ms),
-    )?;
-    println!("  first frame: {}", format_frame(&first_frame));
-
-    let source_size = (first_frame.width, first_frame.height);
-    let graph_input_size = EffectGraphSize::new(first_frame.width, first_frame.height);
-    let graph = build_effect_graph(&library, &effects, graph_input_size, args.target_size)?;
-    print_scaling_plan("captured", graph_input_size, &graph);
-    let presenter_filter = presenter_filter_for_graph(&graph);
-    println!("  presenter filter: {presenter_filter:?}");
-    let graph_compiler = effect_graph_compiler(&args, &library)?;
-    let compiled_graph = compile_selected_graph_with_compiler(
-        &graph_compiler,
-        &graph,
-        args.compile_effects || args.validate_pipelines || args.capture_smoke_frames == 0,
-    )?;
-
-    if args.validate_pipelines {
-        validate_compiled_graph(compiled_graph.as_ref().unwrap())?;
-    }
-
-    let input_mapper = Arc::new(Mutex::new(InputMapper {
-        source_size,
-        source_origin,
-        dest_size: (graph.final_size.width, graph.final_size.height),
-    }));
-    let input_tx = if matches!(session.input_mode, InputMode::PortalRemoteDesktop) {
-        Some(
-            start_input_forwarder(&session, input_mapper.clone())
-                .await
-                .context("starting portal input forwarder")?,
-        )
-    } else {
-        None
-    };
-    let input_mapper = input_tx.as_ref().map(|_| input_mapper);
-
-    let mut presenter_options =
-        PresenterOptions::new("Magpie Linux", graph.final_size).with_filter(presenter_filter);
-    if let Some(compiled_graph) = compiled_graph {
-        presenter_options = presenter_options
-            .with_effect_graph(compiled_graph)
-            .with_effect_graph_builder(runtime_effect_graph_builder(
-                library.clone(),
-                effects.clone(),
-                args.target_size,
-                graph_compiler,
-            ));
-    }
-
-    run_presenter(
-        capture,
-        Some(first_frame),
-        presenter_options,
-        input_tx,
-        input_mapper,
-        stats_interval(args.stats_interval_ms),
-    )?;
     Ok(())
 }
 
@@ -491,29 +394,6 @@ fn print_compiled_graph_stats(label: &str, compiled: &CompiledEffectGraph) {
     );
 }
 
-fn runtime_effect_graph_builder(
-    library: EffectLibrary,
-    effects: Vec<EffectOption>,
-    target_size: EffectGraphSize,
-    compiler: DxcCompiler,
-) -> impl Fn(EffectGraphSize) -> std::result::Result<CompiledEffectGraph, RenderError>
-+ Send
-+ Sync
-+ 'static {
-    move |input_size| {
-        let graph = EffectGraph::build(
-            &library,
-            &effects,
-            input_size,
-            target_size,
-            AppendBicubic::WindowedFill,
-        )?;
-        let compiled = compile_graph_with_compiler(&compiler, &graph)?;
-        print_compiled_graph_stats("rebuilt graph", &compiled);
-        Ok(compiled)
-    }
-}
-
 fn validate_compiled_graph(compiled_graph: &CompiledEffectGraph) -> Result<()> {
     let (device, _queue) = request_headless_device()?;
     let pipelines = create_compute_pipelines(&device, compiled_graph)?;
@@ -523,38 +403,6 @@ fn validate_compiled_graph(compiled_graph: &CompiledEffectGraph) -> Result<()> {
         pipelines.pass_count()
     );
     Ok(())
-}
-
-fn validate_capture_region(stream_size: Option<(u32, u32)>, crop: Option<[u32; 4]>) -> Result<()> {
-    let (Some((stream_width, stream_height)), Some([left, top, width, height])) =
-        (stream_size, crop)
-    else {
-        return Ok(());
-    };
-    let right = left.checked_add(width);
-    let bottom = top.checked_add(height);
-    if right.is_none_or(|right| right > stream_width)
-        || bottom.is_none_or(|bottom| bottom > stream_height)
-    {
-        bail!(
-            "crop left={left} top={top} width={width} height={height} exceeds portal stream {stream_width}x{stream_height}"
-        );
-    }
-    Ok(())
-}
-
-fn capture_source_region(
-    stream_size: Option<(u32, u32)>,
-    crop: Option<[u32; 4]>,
-    fallback: EffectGraphSize,
-) -> ((u32, u32), (u32, u32)) {
-    if let Some([left, top, width, height]) = crop {
-        return ((width, height), (left, top));
-    }
-    (
-        stream_size.unwrap_or((fallback.width, fallback.height)),
-        (0, 0),
-    )
 }
 
 fn apply_restore_token_options(
@@ -576,6 +424,87 @@ fn apply_restore_token_options(
 
 fn stats_interval(stats_interval_ms: u64) -> Option<Duration> {
     (stats_interval_ms > 0).then(|| Duration::from_millis(stats_interval_ms))
+}
+
+fn handle_scale_session_event(
+    event: ScaleSessionEvent,
+    config_path: &Path,
+    config: &mut Config,
+) -> Result<()> {
+    match event {
+        ScaleSessionEvent::PortalSession(session) => {
+            println!("Portal session");
+            println!("  session: {}", session.session_handle);
+            println!(
+                "  stream: node={:?} serial={:?} size={:?} mapping={:?} source={:?}",
+                session.stream.node_id,
+                session.stream.pipewire_serial,
+                session.stream.size,
+                session.stream.mapping_id,
+                session.stream.source_type
+            );
+            if let Some(restore_token) = &session.restore_token
+                && config.capture.restore_token.as_deref() != Some(restore_token.as_str())
+            {
+                config.capture.restore_token = Some(restore_token.clone());
+                config.save(config_path).with_context(|| {
+                    format!(
+                        "saving refreshed restore token to {}",
+                        config_path.display()
+                    )
+                })?;
+                println!("  restore token: refreshed in {}", config_path.display());
+            }
+        }
+        ScaleSessionEvent::GStreamerPipeline(description) => {
+            println!("GStreamer pipeline: {description}");
+        }
+        ScaleSessionEvent::CaptureFrame { index, frame } => {
+            if index == 1 {
+                println!("  first frame: {frame}");
+            } else {
+                println!("  frame {index}: {frame}");
+            }
+        }
+        ScaleSessionEvent::ScalingPlan(plan) => print_runtime_scaling_plan("captured", &plan),
+        ScaleSessionEvent::PresenterFilter(filter) => {
+            println!("  presenter filter: {filter:?}");
+        }
+        ScaleSessionEvent::CompiledGraph(summary) => {
+            println!(
+                "  {}: {} nodes, {} passes, {} bytes SPIR-V",
+                summary.label, summary.nodes, summary.passes, summary.spirv_bytes
+            );
+        }
+        ScaleSessionEvent::ValidatedPipelines(summary) => {
+            println!(
+                "  validated pipelines: {} nodes, {} passes",
+                summary.nodes, summary.passes
+            );
+        }
+    }
+    Ok(())
+}
+
+fn print_runtime_scaling_plan(input_label: &str, plan: &ScalingPlanSummary) {
+    println!("Scaling plan");
+    println!(
+        "  input ({input_label}): {}x{}",
+        plan.input_size.width, plan.input_size.height
+    );
+    for node in &plan.nodes {
+        let suffix = if node.appended { " (auto Bicubic)" } else { "" };
+        println!(
+            "  {}. {}{}: {}x{} -> {}x{}",
+            node.index,
+            node.name,
+            suffix,
+            node.input_size.width,
+            node.input_size.height,
+            node.output_size.width,
+            node.output_size.height
+        );
+    }
 }
 
 fn effects(args: EffectsArgs) -> Result<()> {
@@ -886,354 +815,6 @@ fn presenter_filter_for_graph(graph: &EffectGraph) -> PresenterFilter {
     PresenterFilter::Linear
 }
 
-fn run_capture_smoke(
-    mut capture: GStreamerPipeWireCapture,
-    frame_count: u32,
-    timeout: Duration,
-) -> Result<()> {
-    capture.start().context("starting GStreamer capture")?;
-    let deadline = Instant::now() + timeout;
-    let mut received = 0u32;
-
-    while received < frame_count && Instant::now() < deadline {
-        if let Some(frame) = capture.next_frame().context("pulling captured frame")? {
-            received += 1;
-            println!("  frame {received}: {}", format_frame(&frame));
-        } else {
-            thread::sleep(Duration::from_millis(8));
-        }
-    }
-
-    if received < frame_count {
-        bail!("captured {received}/{frame_count} frames before timeout");
-    }
-    Ok(())
-}
-
-fn start_capture_with_first_frame(
-    mut capture: GStreamerPipeWireCapture,
-    timeout: Duration,
-) -> Result<(GStreamerPipeWireCapture, CapturedFrame)> {
-    capture.start().context("starting GStreamer capture")?;
-    let first_frame = wait_for_captured_frame(&mut capture, timeout)?;
-    Ok((capture, first_frame))
-}
-
-fn wait_for_captured_frame(
-    capture: &mut GStreamerPipeWireCapture,
-    timeout: Duration,
-) -> Result<CapturedFrame> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some(frame) = capture.next_frame().context("pulling captured frame")? {
-            return Ok(frame);
-        }
-        thread::sleep(Duration::from_millis(8));
-    }
-    bail!("captured no frames before timeout");
-}
-
-#[derive(Debug)]
-struct CaptureStats {
-    interval: Option<Duration>,
-    started: Instant,
-    last_emit: Instant,
-    frames: u64,
-    last_emit_frames: u64,
-}
-
-impl CaptureStats {
-    fn new(interval: Option<Duration>) -> Self {
-        let now = Instant::now();
-        Self {
-            interval,
-            started: now,
-            last_emit: now,
-            frames: 0,
-            last_emit_frames: 0,
-        }
-    }
-
-    fn record(&mut self, frame: &CapturedFrame) {
-        self.frames += 1;
-        let Some(interval) = self.interval else {
-            return;
-        };
-        let now = Instant::now();
-        let since_emit = now.saturating_duration_since(self.last_emit);
-        if since_emit < interval {
-            return;
-        }
-        let recent_frames = self.frames.saturating_sub(self.last_emit_frames);
-        let recent_fps = recent_frames as f64 / since_emit.as_secs_f64().max(f64::EPSILON);
-        let total_elapsed = now
-            .saturating_duration_since(self.started)
-            .as_secs_f64()
-            .max(f64::EPSILON);
-        let avg_fps = self.frames as f64 / total_elapsed;
-        eprintln!(
-            "stats: frames={} fps={:.1} avg={:.1} last={}",
-            self.frames,
-            recent_fps,
-            avg_fps,
-            format_frame(frame)
-        );
-        self.last_emit = now;
-        self.last_emit_frames = self.frames;
-    }
-}
-
-fn run_presenter(
-    mut capture: GStreamerPipeWireCapture,
-    mut first_frame: Option<CapturedFrame>,
-    options: PresenterOptions,
-    input_tx: Option<mpsc::UnboundedSender<PresenterInputEvent>>,
-    input_mapper: Option<SharedInputMapper>,
-    stats_interval: Option<Duration>,
-) -> Result<()> {
-    let mut stats = CaptureStats::new(stats_interval);
-    run_cpu_frame_presenter_with_input(
-        options,
-        move || {
-            if let Some(frame) = first_frame.take() {
-                record_captured_frame(&mut stats, &input_mapper, &frame)?;
-                return captured_frame_to_cpu(frame).map(Some);
-            }
-            match capture.next_frame() {
-                Ok(Some(frame)) => {
-                    record_captured_frame(&mut stats, &input_mapper, &frame)?;
-                    captured_frame_to_cpu(frame).map(Some)
-                }
-                Ok(None) => {
-                    thread::sleep(Duration::from_millis(4));
-                    Ok(None)
-                }
-                Err(err) => Err(err.to_string()),
-            }
-        },
-        move |event| {
-            if let Some(input_tx) = &input_tx {
-                input_tx
-                    .send(event)
-                    .map_err(|err| format!("input forwarder stopped: {err}"))?;
-            }
-            Ok(())
-        },
-    )
-    .context("running wgpu presenter")
-}
-
-type SharedInputMapper = Arc<Mutex<InputMapper>>;
-
-fn record_captured_frame(
-    stats: &mut CaptureStats,
-    input_mapper: &Option<SharedInputMapper>,
-    frame: &CapturedFrame,
-) -> std::result::Result<(), String> {
-    stats.record(frame);
-    if let Some(input_mapper) = input_mapper {
-        input_mapper
-            .lock()
-            .map_err(|_| "input mapper lock poisoned".to_string())?
-            .source_size = (frame.width, frame.height);
-    }
-    Ok(())
-}
-
-async fn start_input_forwarder(
-    session: &PortalSession,
-    mapper: SharedInputMapper,
-) -> Result<mpsc::UnboundedSender<PresenterInputEvent>> {
-    let input = XdgRemoteDesktopInput::new(session)
-        .await
-        .context("connecting to RemoteDesktop input session")?;
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        while let Some(event) = rx.recv().await {
-            let mapper = match mapper.lock() {
-                Ok(mapper) => *mapper,
-                Err(_) => {
-                    eprintln!("input forwarding failed: input mapper lock poisoned");
-                    continue;
-                }
-            };
-            if let Err(err) = forward_input_event(&input, &mapper, event).await {
-                eprintln!("input forwarding failed: {err}");
-            }
-        }
-    });
-    Ok(tx)
-}
-
-async fn forward_input_event(
-    input: &XdgRemoteDesktopInput,
-    mapper: &InputMapper,
-    event: PresenterInputEvent,
-) -> std::result::Result<(), magpie_portal::PortalError> {
-    match event {
-        PresenterInputEvent::PointerMoved { x, y } => {
-            let position = mapper.dest_to_source(PointerPosition { x, y });
-            input.pointer_position(position).await
-        }
-        PresenterInputEvent::PointerButton { button, state } => {
-            input
-                .pointer_button(evdev_button(button), portal_button_state(state))
-                .await
-        }
-        PresenterInputEvent::MouseWheel { dx, dy } => input.pointer_axis(dx, dy).await,
-        PresenterInputEvent::Keyboard {
-            physical_key,
-            native_keycode,
-            state,
-        } => {
-            if let Some(keycode) = native_keycode
-                .and_then(xkb_to_evdev_keycode)
-                .or_else(|| presenter_physical_key_to_evdev(&physical_key))
-            {
-                input.keyboard_key(keycode, portal_key_state(state)).await?;
-            }
-            Ok(())
-        }
-    }
-}
-
-fn portal_button_state(state: PresenterButtonState) -> PointerButtonState {
-    match state {
-        PresenterButtonState::Pressed => PointerButtonState::Pressed,
-        PresenterButtonState::Released => PointerButtonState::Released,
-    }
-}
-
-fn portal_key_state(state: PresenterButtonState) -> KeyState {
-    match state {
-        PresenterButtonState::Pressed => KeyState::Pressed,
-        PresenterButtonState::Released => KeyState::Released,
-    }
-}
-
-fn evdev_button(button: PresenterMouseButton) -> u32 {
-    match button {
-        PresenterMouseButton::Left => 0x110,
-        PresenterMouseButton::Right => 0x111,
-        PresenterMouseButton::Middle => 0x112,
-        PresenterMouseButton::Back => 0x113,
-        PresenterMouseButton::Forward => 0x114,
-        PresenterMouseButton::Other(code) => code as u32,
-    }
-}
-
-fn xkb_to_evdev_keycode(xkb_keycode: u32) -> Option<u32> {
-    xkb_keycode.checked_sub(8)
-}
-
-fn presenter_physical_key_to_evdev(physical_key: &str) -> Option<u32> {
-    let key = physical_key.strip_prefix("Code(")?.strip_suffix(')')?;
-    Some(match key {
-        "Escape" => 1,
-        "Digit1" => 2,
-        "Digit2" => 3,
-        "Digit3" => 4,
-        "Digit4" => 5,
-        "Digit5" => 6,
-        "Digit6" => 7,
-        "Digit7" => 8,
-        "Digit8" => 9,
-        "Digit9" => 10,
-        "Digit0" => 11,
-        "Minus" => 12,
-        "Equal" => 13,
-        "Backspace" => 14,
-        "Tab" => 15,
-        "KeyQ" => 16,
-        "KeyW" => 17,
-        "KeyE" => 18,
-        "KeyR" => 19,
-        "KeyT" => 20,
-        "KeyY" => 21,
-        "KeyU" => 22,
-        "KeyI" => 23,
-        "KeyO" => 24,
-        "KeyP" => 25,
-        "BracketLeft" => 26,
-        "BracketRight" => 27,
-        "Enter" => 28,
-        "ControlLeft" => 29,
-        "KeyA" => 30,
-        "KeyS" => 31,
-        "KeyD" => 32,
-        "KeyF" => 33,
-        "KeyG" => 34,
-        "KeyH" => 35,
-        "KeyJ" => 36,
-        "KeyK" => 37,
-        "KeyL" => 38,
-        "Semicolon" => 39,
-        "Quote" => 40,
-        "Backquote" => 41,
-        "ShiftLeft" => 42,
-        "Backslash" => 43,
-        "KeyZ" => 44,
-        "KeyX" => 45,
-        "KeyC" => 46,
-        "KeyV" => 47,
-        "KeyB" => 48,
-        "KeyN" => 49,
-        "KeyM" => 50,
-        "Comma" => 51,
-        "Period" => 52,
-        "Slash" => 53,
-        "ShiftRight" => 54,
-        "NumpadMultiply" => 55,
-        "AltLeft" => 56,
-        "Space" => 57,
-        "CapsLock" => 58,
-        "F1" => 59,
-        "F2" => 60,
-        "F3" => 61,
-        "F4" => 62,
-        "F5" => 63,
-        "F6" => 64,
-        "F7" => 65,
-        "F8" => 66,
-        "F9" => 67,
-        "F10" => 68,
-        "NumLock" => 69,
-        "ScrollLock" => 70,
-        "Numpad7" => 71,
-        "Numpad8" => 72,
-        "Numpad9" => 73,
-        "NumpadSubtract" => 74,
-        "Numpad4" => 75,
-        "Numpad5" => 76,
-        "Numpad6" => 77,
-        "NumpadAdd" => 78,
-        "Numpad1" => 79,
-        "Numpad2" => 80,
-        "Numpad3" => 81,
-        "Numpad0" => 82,
-        "NumpadDecimal" => 83,
-        "F11" => 87,
-        "F12" => 88,
-        "NumpadEnter" => 96,
-        "ControlRight" => 97,
-        "NumpadDivide" => 98,
-        "AltRight" => 100,
-        "Home" => 102,
-        "ArrowUp" => 103,
-        "PageUp" => 104,
-        "ArrowLeft" => 105,
-        "ArrowRight" => 106,
-        "End" => 107,
-        "ArrowDown" => 108,
-        "PageDown" => 109,
-        "Insert" => 110,
-        "Delete" => 111,
-        "MetaLeft" => 125,
-        "MetaRight" => 126,
-        _ => return None,
-    })
-}
-
 fn write_captured_frame(path: &Path, frame: &CapturedFrame) -> Result<()> {
     let bytes = captured_frame_to_ppm(frame)?;
     fs::write(path, bytes).with_context(|| format!("writing captured frame to {}", path.display()))
@@ -1290,113 +871,14 @@ fn captured_frame_to_ppm(frame: &CapturedFrame) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn captured_frame_to_cpu(frame: CapturedFrame) -> Result<CpuFrame, String> {
-    let format = match frame.format {
-        PixelFormat::Rgba8 => CpuFrameFormat::Rgba8,
-        PixelFormat::Bgra8 => CpuFrameFormat::Bgra8,
-    };
-    let FrameData::Cpu(data) = frame.data else {
-        return Err("DMABuf direct presenter import is not implemented yet".to_string());
-    };
-    Ok(CpuFrame {
-        width: frame.width,
-        height: frame.height,
-        stride: frame.stride,
-        format,
-        data,
-    })
-}
-
-fn format_frame(frame: &CapturedFrame) -> String {
-    let bytes = match &frame.data {
-        FrameData::Cpu(data) => format!("cpu={} bytes", data.len()),
-        FrameData::DmaBuf {
-            fd,
-            offset,
-            stride,
-            modifier,
-        } => format!("dmabuf fd={fd} offset={offset} stride={stride} modifier={modifier:?}"),
-    };
-    let pts = frame
-        .pts
-        .map(|pts| format!(" pts={}ms", pts.as_millis()))
-        .unwrap_or_default();
-    format!(
-        "{}x{} {} stride={} {bytes}{pts}",
-        frame.width,
-        frame.height,
-        display_format(frame.format),
-        frame.stride
-    )
-}
-
-fn display_format(format: PixelFormat) -> &'static str {
-    match format {
-        PixelFormat::Rgba8 => "RGBA8",
-        PixelFormat::Bgra8 => "BGRA8",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn capture_source_region_uses_portal_stream_size() {
-        let (size, origin) =
-            capture_source_region(Some((1920, 1080)), None, EffectGraphSize::new(1280, 720));
-
-        assert_eq!(size, (1920, 1080));
-        assert_eq!(origin, (0, 0));
-    }
-
-    #[test]
-    fn capture_source_region_uses_crop_size_and_origin() {
-        let (size, origin) = capture_source_region(
-            Some((1920, 1080)),
-            Some([100, 50, 640, 360]),
-            EffectGraphSize::new(1280, 720),
-        );
-
-        assert_eq!(size, (640, 360));
-        assert_eq!(origin, (100, 50));
-    }
-
-    #[test]
-    fn validates_crop_against_known_stream_size() {
-        assert!(validate_capture_region(Some((800, 600)), Some([10, 10, 100, 100])).is_ok());
-        assert!(validate_capture_region(Some((800, 600)), Some([700, 500, 200, 200])).is_err());
-    }
-
-    #[test]
     fn stats_interval_zero_disables_reporting() {
         assert_eq!(stats_interval(0), None);
         assert_eq!(stats_interval(250), Some(Duration::from_millis(250)));
-    }
-
-    #[test]
-    fn captured_frames_update_input_mapper_source_size() {
-        let mapper = Arc::new(Mutex::new(InputMapper {
-            source_size: (320, 180),
-            source_origin: (10, 20),
-            dest_size: (640, 360),
-        }));
-        let frame = CapturedFrame {
-            width: 800,
-            height: 450,
-            format: PixelFormat::Rgba8,
-            stride: 3200,
-            pts: None,
-            data: FrameData::Cpu(Vec::new()),
-        };
-        let mut stats = CaptureStats::new(None);
-
-        record_captured_frame(&mut stats, &Some(mapper.clone()), &frame).unwrap();
-
-        let mapper = mapper.lock().unwrap();
-        assert_eq!(mapper.source_size, (800, 450));
-        assert_eq!(mapper.source_origin, (10, 20));
-        assert_eq!(mapper.dest_size, (640, 360));
     }
 
     #[test]

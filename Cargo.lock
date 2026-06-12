@@ -1366,6 +1366,7 @@ dependencies = [
  "magpie-core",
  "magpie-portal",
  "magpie-render",
+ "magpie-runtime",
  "tokio",
 ]
 
