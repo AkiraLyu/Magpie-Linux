@@ -671,7 +671,9 @@ fn handle_scale_session_event(
 ) -> Result<()> {
     match event {
         ScaleSessionEvent::InputFallback { reason } => {
-            eprintln!("portal input unavailable ({reason}); retrying with ScreenCast-only capture");
+            eprintln!(
+                "portal input unavailable ({reason}); retrying with capture-only portal session"
+            );
         }
         ScaleSessionEvent::InputForwardingEnabled => {
             println!("  portal input: enabled");

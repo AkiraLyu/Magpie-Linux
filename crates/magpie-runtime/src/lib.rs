@@ -331,12 +331,10 @@ where
                 .start_window_session(capture, InputMode::Disabled)
                 .await
                 .with_context(|| {
-                    format!(
-                        "starting portal ScreenCast-only session after input fallback: {reason}"
-                    )
+                    format!("starting portal capture-only session after input fallback: {reason}")
                 })
         }
-        Err(err) => Err(err).context("starting portal ScreenCast session"),
+        Err(err) => Err(err).context("starting portal capture session"),
     }
 }
 
@@ -1373,7 +1371,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn falls_back_to_screencast_only_when_input_session_fails() {
+    async fn falls_back_to_capture_only_when_input_session_fails() {
         let portal = FallbackPortal::default();
         let mut events = Vec::new();
 
