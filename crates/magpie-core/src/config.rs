@@ -146,6 +146,7 @@ fn default_prefer_dmabuf() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ScalingType;
 
     #[test]
     fn capture_options_prefer_dmabuf_by_default() {
@@ -163,6 +164,41 @@ mod tests {
                 .iter()
                 .any(|mode| mode.name == config.default_preset)
         );
+    }
+
+    #[test]
+    fn default_scaling_modes_match_windows_defaults() {
+        let modes = default_scaling_modes();
+
+        assert_eq!(
+            modes
+                .iter()
+                .map(|mode| mode.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "Lanczos",
+                "FSR",
+                "FSRCNNX",
+                "CuNNy",
+                "Anime4K",
+                "CRT-Geom",
+                "Integer Scale 2x"
+            ]
+        );
+        assert_eq!(modes[0].effects[0].name, "Lanczos");
+        assert_eq!(modes[0].effects[0].scaling_type, ScalingType::Fit);
+        assert_eq!(modes[1].effects[0].name, "FSR/FSR_EASU");
+        assert_eq!(modes[1].effects[0].scaling_type, ScalingType::Fit);
+        assert_eq!(modes[1].effects[1].name, "FSR/FSR_RCAS");
+        assert_eq!(modes[1].effects[1].parameters.get("sharpness"), Some(&0.87));
+        assert_eq!(modes[5].effects[0].name, "CRT/CRT_Geom");
+        assert_eq!(
+            modes[5].effects[0].parameters.get("cornerSize"),
+            Some(&0.001)
+        );
+        assert_eq!(modes[6].effects[0].name, "Nearest");
+        assert_eq!(modes[6].effects[0].scaling_type, ScalingType::Normal);
+        assert_eq!(modes[6].effects[0].scale, (2.0, 2.0));
     }
 
     #[test]
