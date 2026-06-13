@@ -14,8 +14,8 @@ use magpie_portal::{
 use magpie_render::{
     AppendBicubic, CompiledEffectGraph, CpuFrame, CpuFrameFormat, DxcCompiler, EffectGraph,
     PresenterButtonState, PresenterFilter, PresenterInputEvent, PresenterMouseButton,
-    PresenterOptions, RenderError, create_compute_pipelines, request_headless_device,
-    run_cpu_frame_presenter_with_input,
+    PresenterOptions, PresenterWindowMode, RenderError, create_compute_pipelines,
+    request_headless_device, run_cpu_frame_presenter_with_input,
 };
 use std::{
     fmt, fs,
@@ -40,6 +40,7 @@ pub struct ScaleSessionRequest {
     pub capture_timeout: Duration,
     pub stats_interval: Option<Duration>,
     pub window_title: String,
+    pub window_mode: PresenterWindowMode,
     pub mode: ScaleSessionMode,
 }
 
@@ -410,11 +411,11 @@ async fn run_present_session(
     let presenter_options = PresenterOptions::new(request.window_title, graph.final_size)
         .with_filter(presenter_filter)
         .with_software_cursor(draw_software_cursor)
+        .with_window_mode(request.window_mode)
         .with_effect_graph(compiled_graph)
         .with_effect_graph_builder(runtime_effect_graph_builder(
             request.library,
             request.effects,
-            request.target_size,
             graph_compiler,
         ));
 
@@ -477,13 +478,12 @@ fn compile_graph_with_compiler(
 fn runtime_effect_graph_builder(
     library: EffectLibrary,
     effects: Vec<EffectOption>,
-    target_size: EffectGraphSize,
     compiler: DxcCompiler,
-) -> impl Fn(EffectGraphSize) -> std::result::Result<CompiledEffectGraph, RenderError>
+) -> impl Fn(EffectGraphSize, EffectGraphSize) -> std::result::Result<CompiledEffectGraph, RenderError>
 + Send
 + Sync
 + 'static {
-    move |input_size| {
+    move |input_size, target_size| {
         let graph = EffectGraph::build(
             &library,
             &effects,

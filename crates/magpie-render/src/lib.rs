@@ -192,6 +192,10 @@ impl CompiledEffectGraph {
     pub fn input_size(&self) -> Option<EffectGraphSize> {
         self.nodes.first().map(|node| node.input_size)
     }
+
+    pub fn final_size(&self) -> EffectGraphSize {
+        self.final_size
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -574,6 +578,15 @@ impl EffectGraphExecutor {
         self.graph.input_size()
     }
 
+    pub fn graph_sizes(&self) -> (EffectGraphSize, EffectGraphSize) {
+        (
+            self.graph
+                .input_size()
+                .unwrap_or(EffectGraphSize::new(1, 1)),
+            self.graph.final_size(),
+        )
+    }
+
     pub fn dispatch<'a>(
         &'a mut self,
         device: &wgpu::Device,
@@ -640,18 +653,25 @@ fn validate_effect_input_size(
 fn effect_executor_needs_rebuild(
     executor: Option<&EffectGraphExecutor>,
     input_size: EffectGraphSize,
+    target_size: EffectGraphSize,
 ) -> bool {
-    effect_input_size_needs_rebuild(
-        executor.and_then(EffectGraphExecutor::input_size),
+    effect_graph_size_needs_rebuild(
+        executor.map(EffectGraphExecutor::graph_sizes),
         input_size,
+        target_size,
     )
 }
 
-fn effect_input_size_needs_rebuild(
-    current: Option<EffectGraphSize>,
+fn effect_graph_size_needs_rebuild(
+    current: Option<(EffectGraphSize, EffectGraphSize)>,
     input_size: EffectGraphSize,
+    target_size: EffectGraphSize,
 ) -> bool {
-    current.map(|current| current != input_size).unwrap_or(true)
+    current
+        .map(|(current_input, current_target)| {
+            current_input != input_size || current_target != target_size
+        })
+        .unwrap_or(true)
 }
 
 struct EffectRuntimeNode {
@@ -1536,8 +1556,17 @@ fn align_copy_bytes_per_row(bytes_per_row: u32) -> u32 {
     bytes_per_row.div_ceil(COPY_BYTES_PER_ROW_ALIGNMENT) * COPY_BYTES_PER_ROW_ALIGNMENT
 }
 
-pub type EffectGraphBuilder =
-    Arc<dyn Fn(EffectGraphSize) -> Result<CompiledEffectGraph, RenderError> + Send + Sync>;
+pub type EffectGraphBuilder = Arc<
+    dyn Fn(EffectGraphSize, EffectGraphSize) -> Result<CompiledEffectGraph, RenderError>
+        + Send
+        + Sync,
+>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresenterWindowMode {
+    Windowed,
+    BorderlessFullscreen,
+}
 
 #[derive(Clone)]
 pub struct PresenterOptions {
@@ -1548,6 +1577,7 @@ pub struct PresenterOptions {
     pub effect_graph: Option<CompiledEffectGraph>,
     pub effect_graph_builder: Option<EffectGraphBuilder>,
     pub software_cursor: bool,
+    pub window_mode: PresenterWindowMode,
 }
 
 impl PresenterOptions {
@@ -1560,6 +1590,7 @@ impl PresenterOptions {
             effect_graph: None,
             effect_graph_builder: None,
             software_cursor: false,
+            window_mode: PresenterWindowMode::Windowed,
         }
     }
 
@@ -1575,7 +1606,7 @@ impl PresenterOptions {
 
     pub fn with_effect_graph_builder(
         mut self,
-        builder: impl Fn(EffectGraphSize) -> Result<CompiledEffectGraph, RenderError>
+        builder: impl Fn(EffectGraphSize, EffectGraphSize) -> Result<CompiledEffectGraph, RenderError>
         + Send
         + Sync
         + 'static,
@@ -1588,6 +1619,11 @@ impl PresenterOptions {
         self.software_cursor = enabled;
         self
     }
+
+    pub fn with_window_mode(mut self, window_mode: PresenterWindowMode) -> Self {
+        self.window_mode = window_mode;
+        self
+    }
 }
 
 impl std::fmt::Debug for PresenterOptions {
@@ -1598,6 +1634,7 @@ impl std::fmt::Debug for PresenterOptions {
             .field("height", &self.height)
             .field("filter", &self.filter)
             .field("software_cursor", &self.software_cursor)
+            .field("window_mode", &self.window_mode)
             .field("effect_graph", &self.effect_graph)
             .field(
                 "effect_graph_builder",
@@ -2168,27 +2205,55 @@ mod tests {
     }
 
     #[test]
-    fn detects_when_effect_input_size_needs_rebuild() {
-        assert!(effect_input_size_needs_rebuild(
+    fn detects_when_effect_graph_size_needs_rebuild() {
+        assert!(effect_graph_size_needs_rebuild(
             None,
-            EffectGraphSize::new(320, 180)
+            EffectGraphSize::new(320, 180),
+            EffectGraphSize::new(640, 360),
         ));
-        assert!(!effect_input_size_needs_rebuild(
-            Some(EffectGraphSize::new(320, 180)),
-            EffectGraphSize::new(320, 180)
+        assert!(!effect_graph_size_needs_rebuild(
+            Some((
+                EffectGraphSize::new(320, 180),
+                EffectGraphSize::new(640, 360)
+            )),
+            EffectGraphSize::new(320, 180),
+            EffectGraphSize::new(640, 360),
         ));
-        assert!(effect_input_size_needs_rebuild(
-            Some(EffectGraphSize::new(320, 180)),
-            EffectGraphSize::new(640, 360)
+        assert!(effect_graph_size_needs_rebuild(
+            Some((
+                EffectGraphSize::new(320, 180),
+                EffectGraphSize::new(640, 360)
+            )),
+            EffectGraphSize::new(640, 360),
+            EffectGraphSize::new(640, 360),
+        ));
+        assert!(effect_graph_size_needs_rebuild(
+            Some((
+                EffectGraphSize::new(320, 180),
+                EffectGraphSize::new(640, 360)
+            )),
+            EffectGraphSize::new(320, 180),
+            EffectGraphSize::new(1920, 1080),
         ));
     }
 
     #[test]
     fn presenter_options_accept_effect_graph_builder() {
         let options = PresenterOptions::new("Test", EffectGraphSize::new(640, 360))
-            .with_effect_graph_builder(|_| Ok(test_compiled_graph()));
+            .with_effect_graph_builder(|_, _| Ok(test_compiled_graph()));
 
         assert!(options.effect_graph_builder.is_some());
+    }
+
+    #[test]
+    fn presenter_options_can_enable_fullscreen_window_mode() {
+        let options = PresenterOptions::new("Test", EffectGraphSize::new(640, 360))
+            .with_window_mode(PresenterWindowMode::BorderlessFullscreen);
+
+        assert_eq!(
+            options.window_mode,
+            PresenterWindowMode::BorderlessFullscreen
+        );
     }
 
     #[test]
@@ -2797,9 +2862,16 @@ impl WgpuCpuPresenter {
         options: &PresenterOptions,
     ) -> Result<Self, RenderError> {
         let size = winit::dpi::PhysicalSize::new(options.width, options.height);
-        let attributes = winit::window::Window::default_attributes()
+        let mut attributes = winit::window::Window::default_attributes()
             .with_title(options.title.clone())
             .with_inner_size(size);
+        if matches!(
+            options.window_mode,
+            PresenterWindowMode::BorderlessFullscreen
+        ) {
+            attributes =
+                attributes.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        }
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
@@ -3005,7 +3077,8 @@ impl WgpuCpuPresenter {
         }
         if let Some(uploaded) = &self.uploaded {
             let input_size = EffectGraphSize::new(uploaded.width, uploaded.height);
-            self.ensure_effect_executor(input_size)?;
+            let target_size = self.render_target_size();
+            self.ensure_effect_executor(input_size, target_size)?;
         }
 
         let surface_texture = match self.surface.get_current_texture() {
@@ -3084,16 +3157,24 @@ impl WgpuCpuPresenter {
         Ok(())
     }
 
-    fn ensure_effect_executor(&mut self, input_size: EffectGraphSize) -> Result<(), RenderError> {
-        if !effect_executor_needs_rebuild(self.effect_executor.as_ref(), input_size) {
+    fn ensure_effect_executor(
+        &mut self,
+        input_size: EffectGraphSize,
+        target_size: EffectGraphSize,
+    ) -> Result<(), RenderError> {
+        if !effect_executor_needs_rebuild(self.effect_executor.as_ref(), input_size, target_size) {
             return Ok(());
         }
         let Some(builder) = &self.effect_graph_builder else {
             return Ok(());
         };
-        let graph = builder(input_size)?;
+        let graph = builder(input_size, target_size)?;
         self.effect_executor = Some(EffectGraphExecutor::new(&self.device, &self.queue, graph)?);
         Ok(())
+    }
+
+    fn render_target_size(&self) -> EffectGraphSize {
+        EffectGraphSize::new(self.config.width.max(1), self.config.height.max(1))
     }
 
     fn upload_frame(&mut self, frame: &CpuFrame) -> Result<(), RenderError> {

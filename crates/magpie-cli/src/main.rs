@@ -6,7 +6,7 @@ use magpie_core::{
     EffectOption, InputMode, ScalingMode, ScalingType,
 };
 use magpie_render::{
-    CpuFrame, CpuFrameFormat, DxcCompiler, OffscreenRgbaImage,
+    CpuFrame, CpuFrameFormat, DxcCompiler, OffscreenRgbaImage, PresenterWindowMode,
     render_compiled_effect_graph_to_buffer,
 };
 use magpie_runtime::{
@@ -65,6 +65,9 @@ struct ScaleArgs {
     /// Target scaled window size used for planning before real capture starts.
     #[arg(long, default_value = "1920x1080", value_parser = parse_size)]
     target_size: EffectGraphSize,
+    /// Open the presenter as a borderless fullscreen window.
+    #[arg(long)]
+    fullscreen: bool,
     /// Override the effects directory.
     #[arg(long)]
     effects_dir: Option<PathBuf>,
@@ -317,6 +320,12 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         "  target: {}x{}",
         args.target_size.width, args.target_size.height
     );
+    let window_mode = if args.fullscreen {
+        PresenterWindowMode::BorderlessFullscreen
+    } else {
+        PresenterWindowMode::Windowed
+    };
+    println!("  window mode: {window_mode:?}");
     if let Some(fps_limit) = capture.fps_limit {
         println!("  fps limit: {fps_limit}");
     }
@@ -402,6 +411,7 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         capture_timeout: Duration::from_millis(args.capture_timeout_ms),
         stats_interval: stats_interval(args.stats_interval_ms),
         window_title: "Magpie Linux".to_string(),
+        window_mode,
         mode,
     };
     let outcome = run_scale_session(request, |event| {
