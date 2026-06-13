@@ -32,6 +32,19 @@ impl Default for CursorMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureSourcePolicy {
+    WindowPreferred,
+    WindowRequired,
+}
+
+impl Default for CaptureSourcePolicy {
+    fn default() -> Self {
+        Self::WindowPreferred
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureOptions {
     #[serde(default)]
@@ -44,6 +57,8 @@ pub struct CaptureOptions {
     pub crop: Option<[u32; 4]>,
     #[serde(default = "default_prefer_dmabuf")]
     pub prefer_dmabuf: bool,
+    #[serde(default)]
+    pub source_policy: CaptureSourcePolicy,
 }
 
 impl Default for CaptureOptions {
@@ -54,6 +69,7 @@ impl Default for CaptureOptions {
             fps_limit: None,
             crop: None,
             prefer_dmabuf: default_prefer_dmabuf(),
+            source_policy: CaptureSourcePolicy::default(),
         }
     }
 }
@@ -151,6 +167,14 @@ mod tests {
     #[test]
     fn capture_options_prefer_dmabuf_by_default() {
         assert!(CaptureOptions::default().prefer_dmabuf);
+    }
+
+    #[test]
+    fn capture_options_prefer_window_sources_by_default() {
+        assert_eq!(
+            CaptureOptions::default().source_policy,
+            CaptureSourcePolicy::WindowPreferred
+        );
     }
 
     #[test]

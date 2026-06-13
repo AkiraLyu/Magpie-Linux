@@ -3,7 +3,9 @@ use magpie_capture::{
     CaptureSource, CapturedFrame, FrameData, GStreamerPipeWireCapture, GStreamerPipeWireConfig,
     PixelFormat,
 };
-use magpie_core::{CaptureOptions, EffectGraphSize, EffectLibrary, EffectOption, InputMode};
+use magpie_core::{
+    CaptureOptions, CaptureSourcePolicy, EffectGraphSize, EffectLibrary, EffectOption, InputMode,
+};
 use magpie_portal::{
     InputMapper, KeyState, PointerButtonState, PointerPosition, PortalClient, PortalInput,
     PortalSession, PortalSourceType, PortalStream, XdgDesktopPortalClient, XdgRemoteDesktopInput,
@@ -243,6 +245,7 @@ where
             source_type: session.stream.source_type,
         })?;
     }
+    enforce_capture_source_policy(&session.stream, request.capture.source_policy)?;
 
     let stream_size = session.stream.size;
     validate_capture_region(stream_size, request.capture.crop)?;
@@ -288,6 +291,21 @@ where
             Ok(ScaleSessionOutcome::Presented)
         }
     }
+}
+
+fn enforce_capture_source_policy(
+    stream: &PortalStream,
+    source_policy: CaptureSourcePolicy,
+) -> Result<()> {
+    if matches!(source_policy, CaptureSourcePolicy::WindowRequired)
+        && stream.source_type != PortalSourceType::Window
+    {
+        bail!(
+            "portal returned a {:?} stream while a Window stream is required",
+            stream.source_type
+        );
+    }
+    Ok(())
 }
 
 async fn start_portal_session_with_input_fallback<P>(
@@ -1110,6 +1128,43 @@ mod tests {
     fn validates_crop_against_known_stream_size() {
         assert!(validate_capture_region(Some((800, 600)), Some([10, 10, 100, 100])).is_ok());
         assert!(validate_capture_region(Some((800, 600)), Some([700, 500, 200, 200])).is_err());
+    }
+
+    #[test]
+    fn window_preferred_allows_non_window_portal_streams() {
+        let stream = test_portal_stream(PortalSourceType::Monitor);
+
+        enforce_capture_source_policy(&stream, CaptureSourcePolicy::WindowPreferred)
+            .expect("default source policy should allow monitor fallback streams");
+    }
+
+    #[test]
+    fn window_required_rejects_non_window_portal_streams() {
+        let stream = test_portal_stream(PortalSourceType::Virtual);
+
+        let err = enforce_capture_source_policy(&stream, CaptureSourcePolicy::WindowRequired)
+            .expect_err("strict source policy should reject non-window streams");
+
+        assert!(err.to_string().contains("Virtual"));
+        assert!(err.to_string().contains("Window stream is required"));
+    }
+
+    #[test]
+    fn window_required_accepts_window_portal_streams() {
+        let stream = test_portal_stream(PortalSourceType::Window);
+
+        enforce_capture_source_policy(&stream, CaptureSourcePolicy::WindowRequired)
+            .expect("strict source policy should accept window streams");
+    }
+
+    fn test_portal_stream(source_type: PortalSourceType) -> PortalStream {
+        PortalStream {
+            node_id: Some(42),
+            pipewire_serial: Some(7),
+            mapping_id: None,
+            size: Some((640, 360)),
+            source_type,
+        }
     }
 
     #[test]

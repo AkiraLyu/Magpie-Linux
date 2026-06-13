@@ -2,8 +2,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use magpie_capture::{CapturedFrame, FrameData, PixelFormat};
 use magpie_core::{
-    CaptureOptions, Config, CursorMode, EffectGraphSize, EffectLibrary, EffectOption, InputMode,
-    ScalingMode, ScalingType,
+    CaptureOptions, CaptureSourcePolicy, Config, CursorMode, EffectGraphSize, EffectLibrary,
+    EffectOption, InputMode, ScalingMode, ScalingType,
 };
 use magpie_render::{
     CpuFrame, CpuFrameFormat, DxcCompiler, OffscreenRgbaImage,
@@ -101,6 +101,9 @@ struct ScaleArgs {
     /// Disable DMABuf caps negotiation and force CPU RGBA capture.
     #[arg(long)]
     no_dmabuf: bool,
+    /// Fail if the portal returns a monitor or virtual stream instead of a window stream.
+    #[arg(long)]
+    require_window_source: bool,
     /// Start GStreamer and capture this many frames before exiting.
     #[arg(long, default_value_t = 0)]
     capture_smoke_frames: u32,
@@ -300,6 +303,9 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     if args.no_dmabuf {
         capture.prefer_dmabuf = false;
     }
+    if args.require_window_source {
+        capture.source_policy = CaptureSourcePolicy::WindowRequired;
+    }
 
     println!("Session configuration");
     println!("  config: {}", config_path.display());
@@ -341,6 +347,7 @@ async fn scale(args: ScaleArgs) -> Result<()> {
             "disabled"
         }
     );
+    println!("  source policy: {:?}", capture.source_policy);
 
     if args.dry_run {
         let plan = plan_scale_effects(&ScalePlanRequest {
