@@ -18,6 +18,7 @@ use magpie_render::{
     request_headless_device, run_cpu_frame_presenter_with_input,
 };
 use std::{
+    collections::HashSet,
     fmt, fs,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -806,66 +807,151 @@ async fn start_input_forwarder(
         .context("connecting to RemoteDesktop input session")?;
     let (tx, mut rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
+        let mut forwarder = RuntimeInputForwarder::new(input, mapper);
         while let Some(event) = rx.recv().await {
-            let mapper = match mapper.lock() {
-                Ok(mapper) => *mapper,
-                Err(_) => {
-                    eprintln!("input forwarding failed: input mapper lock poisoned");
-                    continue;
-                }
-            };
-            if let Err(err) = forward_input_event(&input, &mapper, event).await {
+            if let Err(err) = forwarder.forward(event).await {
                 eprintln!("input forwarding failed: {err}");
             }
         }
+        forwarder.release_all().await;
     });
     Ok(tx)
 }
 
-async fn forward_input_event(
-    input: &XdgRemoteDesktopInput,
-    mapper: &InputMapper,
-    event: PresenterInputEvent,
-) -> std::result::Result<(), magpie_portal::PortalError> {
-    match event {
-        PresenterInputEvent::Resized { .. } => Ok(()),
-        PresenterInputEvent::PointerMoved { x, y } => {
-            let position = mapper.dest_to_source(PointerPosition { x, y });
-            input.pointer_position(position).await
+struct RuntimeInputForwarder<I> {
+    input: I,
+    mapper: SharedInputMapper,
+    pressed_buttons: HashSet<u32>,
+    pressed_keys: HashSet<u32>,
+}
+
+impl<I> RuntimeInputForwarder<I>
+where
+    I: PortalInput,
+{
+    fn new(input: I, mapper: SharedInputMapper) -> Self {
+        Self {
+            input,
+            mapper,
+            pressed_buttons: HashSet::new(),
+            pressed_keys: HashSet::new(),
         }
-        PresenterInputEvent::PointerButton { button, state } => {
-            input
-                .pointer_button(evdev_button(button), portal_button_state(state))
-                .await
-        }
-        PresenterInputEvent::MouseWheel { dx, dy } => input.pointer_axis(dx, dy).await,
-        PresenterInputEvent::Keyboard {
-            physical_key,
-            native_keycode,
-            state,
-        } => {
-            if let Some(keycode) = native_keycode
-                .and_then(xkb_to_evdev_keycode)
-                .or_else(|| presenter_physical_key_to_evdev(&physical_key))
-            {
-                input.keyboard_key(keycode, portal_key_state(state)).await?;
+    }
+
+    async fn forward(&mut self, event: PresenterInputEvent) -> std::result::Result<(), String> {
+        match event {
+            PresenterInputEvent::Resized { .. } => Ok(()),
+            PresenterInputEvent::Focused { focused } => {
+                if !focused {
+                    self.release_all().await;
+                }
+                Ok(())
             }
-            Ok(())
+            PresenterInputEvent::PointerMoved { x, y } => {
+                let mapper = self.current_mapper()?;
+                let position = mapper.dest_to_source(PointerPosition { x, y });
+                self.input
+                    .pointer_position(position)
+                    .await
+                    .map_err(|err| err.to_string())
+            }
+            PresenterInputEvent::PointerButton { button, state } => {
+                self.forward_button(evdev_button(button), state).await
+            }
+            PresenterInputEvent::MouseWheel { dx, dy } => self
+                .input
+                .pointer_axis(dx, dy)
+                .await
+                .map_err(|err| err.to_string()),
+            PresenterInputEvent::Keyboard {
+                physical_key,
+                native_keycode,
+                state,
+            } => {
+                if let Some(keycode) = keyboard_evdev_keycode(&physical_key, native_keycode) {
+                    self.forward_key(keycode, state).await?;
+                }
+                Ok(())
+            }
         }
     }
-}
 
-fn portal_button_state(state: PresenterButtonState) -> PointerButtonState {
-    match state {
-        PresenterButtonState::Pressed => PointerButtonState::Pressed,
-        PresenterButtonState::Released => PointerButtonState::Released,
+    async fn forward_button(
+        &mut self,
+        button: u32,
+        state: PresenterButtonState,
+    ) -> std::result::Result<(), String> {
+        match state {
+            PresenterButtonState::Pressed => {
+                if self.pressed_buttons.contains(&button) {
+                    return Ok(());
+                }
+                self.input
+                    .pointer_button(button, PointerButtonState::Pressed)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                self.pressed_buttons.insert(button);
+            }
+            PresenterButtonState::Released => {
+                self.input
+                    .pointer_button(button, PointerButtonState::Released)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                self.pressed_buttons.remove(&button);
+            }
+        }
+        Ok(())
     }
-}
 
-fn portal_key_state(state: PresenterButtonState) -> KeyState {
-    match state {
-        PresenterButtonState::Pressed => KeyState::Pressed,
-        PresenterButtonState::Released => KeyState::Released,
+    async fn forward_key(
+        &mut self,
+        keycode: u32,
+        state: PresenterButtonState,
+    ) -> std::result::Result<(), String> {
+        match state {
+            PresenterButtonState::Pressed => {
+                if self.pressed_keys.contains(&keycode) {
+                    return Ok(());
+                }
+                self.input
+                    .keyboard_key(keycode, KeyState::Pressed)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                self.pressed_keys.insert(keycode);
+            }
+            PresenterButtonState::Released => {
+                self.input
+                    .keyboard_key(keycode, KeyState::Released)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                self.pressed_keys.remove(&keycode);
+            }
+        }
+        Ok(())
+    }
+
+    async fn release_all(&mut self) {
+        for button in self.pressed_buttons.drain().collect::<Vec<_>>() {
+            if let Err(err) = self
+                .input
+                .pointer_button(button, PointerButtonState::Released)
+                .await
+            {
+                eprintln!("input forwarding failed while releasing button {button}: {err}");
+            }
+        }
+        for keycode in self.pressed_keys.drain().collect::<Vec<_>>() {
+            if let Err(err) = self.input.keyboard_key(keycode, KeyState::Released).await {
+                eprintln!("input forwarding failed while releasing key {keycode}: {err}");
+            }
+        }
+    }
+
+    fn current_mapper(&self) -> std::result::Result<InputMapper, String> {
+        self.mapper
+            .lock()
+            .map(|mapper| *mapper)
+            .map_err(|_| "input mapper lock poisoned".to_string())
     }
 }
 
@@ -882,6 +968,12 @@ fn evdev_button(button: PresenterMouseButton) -> u32 {
 
 fn xkb_to_evdev_keycode(xkb_keycode: u32) -> Option<u32> {
     xkb_keycode.checked_sub(8)
+}
+
+fn keyboard_evdev_keycode(physical_key: &str, native_keycode: Option<u32>) -> Option<u32> {
+    native_keycode
+        .and_then(xkb_to_evdev_keycode)
+        .or_else(|| presenter_physical_key_to_evdev(physical_key))
 }
 
 fn presenter_physical_key_to_evdev(physical_key: &str) -> Option<u32> {
@@ -1416,6 +1508,154 @@ mod tests {
         .expect("zero resize should clamp mapper");
 
         assert_eq!(mapper.lock().unwrap().dest_size, (1, 1));
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingInput {
+        events: Mutex<Vec<String>>,
+    }
+
+    impl RecordingInput {
+        fn events(&self) -> Vec<String> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl PortalInput for RecordingInput {
+        async fn pointer_motion(
+            &self,
+            motion: magpie_portal::PointerMotion,
+        ) -> std::result::Result<(), PortalError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("motion:{:.1},{:.1}", motion.dx, motion.dy));
+            Ok(())
+        }
+
+        async fn pointer_position(
+            &self,
+            position: PointerPosition,
+        ) -> std::result::Result<(), PortalError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("position:{:.1},{:.1}", position.x, position.y));
+            Ok(())
+        }
+
+        async fn pointer_button(
+            &self,
+            button: u32,
+            state: PointerButtonState,
+        ) -> std::result::Result<(), PortalError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("button:{button}:{state:?}"));
+            Ok(())
+        }
+
+        async fn pointer_axis(&self, dx: f64, dy: f64) -> std::result::Result<(), PortalError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("axis:{dx:.1},{dy:.1}"));
+            Ok(())
+        }
+
+        async fn keyboard_key(
+            &self,
+            keycode: u32,
+            state: KeyState,
+        ) -> std::result::Result<(), PortalError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("key:{keycode}:{state:?}"));
+            Ok(())
+        }
+    }
+
+    fn test_input_mapper() -> SharedInputMapper {
+        Arc::new(Mutex::new(InputMapper {
+            source_size: (640, 360),
+            source_origin: (0, 0),
+            dest_size: (1280, 720),
+        }))
+    }
+
+    #[tokio::test]
+    async fn input_forwarder_releases_pressed_inputs_on_focus_loss() {
+        let input = RecordingInput::default();
+        let mut forwarder = RuntimeInputForwarder::new(input, test_input_mapper());
+
+        forwarder
+            .forward(PresenterInputEvent::PointerButton {
+                button: PresenterMouseButton::Left,
+                state: PresenterButtonState::Pressed,
+            })
+            .await
+            .expect("button press should forward");
+        forwarder
+            .forward(PresenterInputEvent::Keyboard {
+                physical_key: "Code(KeyA)".to_string(),
+                native_keycode: None,
+                state: PresenterButtonState::Pressed,
+            })
+            .await
+            .expect("key press should forward");
+        forwarder
+            .forward(PresenterInputEvent::Focused { focused: false })
+            .await
+            .expect("focus loss should release tracked inputs");
+
+        assert_eq!(
+            forwarder.input.events(),
+            vec![
+                "button:272:Pressed",
+                "key:30:Pressed",
+                "button:272:Released",
+                "key:30:Released",
+            ]
+        );
+        assert!(forwarder.pressed_buttons.is_empty());
+        assert!(forwarder.pressed_keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn input_forwarder_deduplicates_repeated_key_presses() {
+        let input = RecordingInput::default();
+        let mut forwarder = RuntimeInputForwarder::new(input, test_input_mapper());
+        let press_a = PresenterInputEvent::Keyboard {
+            physical_key: "Code(KeyA)".to_string(),
+            native_keycode: None,
+            state: PresenterButtonState::Pressed,
+        };
+
+        forwarder
+            .forward(press_a.clone())
+            .await
+            .expect("first key press should forward");
+        forwarder
+            .forward(press_a)
+            .await
+            .expect("duplicate key press should be ignored");
+        forwarder
+            .forward(PresenterInputEvent::Keyboard {
+                physical_key: "Code(KeyA)".to_string(),
+                native_keycode: None,
+                state: PresenterButtonState::Released,
+            })
+            .await
+            .expect("key release should forward");
+
+        assert_eq!(
+            forwarder.input.events(),
+            vec!["key:30:Pressed", "key:30:Released"]
+        );
+        assert!(forwarder.pressed_keys.is_empty());
     }
 
     #[derive(Debug, Default)]

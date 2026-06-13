@@ -1700,6 +1700,9 @@ pub enum PresenterInputEvent {
         native_keycode: Option<u32>,
         state: PresenterButtonState,
     },
+    Focused {
+        focused: bool,
+    },
 }
 
 pub fn run_cpu_frame_presenter<F>(
@@ -2711,7 +2714,10 @@ where
         }
 
         match event {
-            winit::event::WindowEvent::CloseRequested => event_loop.exit(),
+            winit::event::WindowEvent::CloseRequested => {
+                self.emit_input(event_loop, PresenterInputEvent::Focused { focused: false });
+                event_loop.exit();
+            }
             winit::event::WindowEvent::Resized(size) => {
                 presenter.resize(size);
                 self.emit_input(
@@ -2759,6 +2765,9 @@ where
                         },
                     );
                 }
+            }
+            winit::event::WindowEvent::Focused(focused) => {
+                self.emit_input(event_loop, PresenterInputEvent::Focused { focused });
             }
             winit::event::WindowEvent::RedrawRequested => {
                 match (self.frame_source)() {
