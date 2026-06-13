@@ -88,7 +88,7 @@ impl GStreamerPipeWireConfig {
 
     pub fn appsink_pipeline_description(&self) -> Result<String, CaptureError> {
         let source_selector = self.pipewire_source_selector()?;
-        let pipeline_tail = if self.prefer_dmabuf {
+        let pipeline_tail = if self.use_dmabuf_caps() {
             "video/x-raw(memory:DMABuf),format=DMA_DRM ! appsink name=frames sync=false max-buffers=2 drop=true"
         } else {
             "video/x-raw ! videoconvert ! video/x-raw,format=RGBA ! appsink name=frames sync=false max-buffers=2 drop=true"
@@ -97,6 +97,10 @@ impl GStreamerPipeWireConfig {
             "pipewiresrc fd={} {} do-timestamp=true ! queue max-size-buffers=2 leaky=downstream ! {}",
             self.pipewire_fd, source_selector, pipeline_tail
         ))
+    }
+
+    pub fn use_dmabuf_caps(&self) -> bool {
+        self.prefer_dmabuf && self.crop.is_none()
     }
 }
 
@@ -145,7 +149,7 @@ impl CaptureSource for GStreamerPipeWireCapture {
                 self.pipeline = Some(pipeline);
                 Ok(())
             }
-            Err(primary) if self.config.prefer_dmabuf => {
+            Err(primary) if self.config.use_dmabuf_caps() => {
                 let mut fallback_config = self.config.clone();
                 fallback_config.prefer_dmabuf = false;
                 match start_pipeline(&fallback_config) {
@@ -181,7 +185,7 @@ impl CaptureSource for GStreamerPipeWireCapture {
         let mut frame = match sample_to_frame(&sample) {
             Ok(frame) => frame,
             Err(err)
-                if self.config.prefer_dmabuf
+                if self.config.use_dmabuf_caps()
                     && should_restart_cpu_fallback_after_frame_error(&err) =>
             {
                 self.restart_with_cpu_fallback(&err)?;
@@ -420,6 +424,18 @@ mod tests {
 
         let description = config.appsink_pipeline_description().unwrap();
 
+        assert!(!description.contains("memory:DMABuf"));
+        assert!(description.contains("video/x-raw ! videoconvert ! video/x-raw,format=RGBA"));
+    }
+
+    #[test]
+    fn pipeline_uses_cpu_caps_when_crop_is_requested() {
+        let mut config = test_config(true);
+        config.crop = Some([10, 20, 320, 180]);
+
+        let description = config.appsink_pipeline_description().unwrap();
+
+        assert!(!config.use_dmabuf_caps());
         assert!(!description.contains("memory:DMABuf"));
         assert!(description.contains("video/x-raw ! videoconvert ! video/x-raw,format=RGBA"));
     }
