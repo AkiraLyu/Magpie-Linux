@@ -13,9 +13,10 @@ use magpie_portal::{
 };
 use magpie_render::{
     AppendBicubic, CompiledEffectGraph, CpuFrame, CpuFrameFormat, DxcCompiler, EffectGraph,
-    PresenterButtonState, PresenterFilter, PresenterInputEvent, PresenterMouseButton,
-    PresenterOptions, PresenterWindowMode, RenderError, create_compute_pipelines,
-    request_headless_device, run_cpu_frame_presenter_with_input,
+    OffscreenRgbaImage, PresenterButtonState, PresenterFilter, PresenterInputEvent,
+    PresenterMouseButton, PresenterOptions, PresenterWindowMode, RenderError,
+    create_compute_pipelines, render_compiled_effect_graph_to_buffer, request_headless_device,
+    run_cpu_frame_presenter_with_input,
 };
 use std::{
     collections::HashSet,
@@ -70,6 +71,7 @@ pub struct ScalePlan {
 pub enum ScaleSessionMode {
     Present,
     CaptureFrame,
+    RenderFrame,
     CaptureSmoke { frame_count: u32 },
 }
 
@@ -77,6 +79,7 @@ pub enum ScaleSessionMode {
 pub enum ScaleSessionOutcome {
     Presented,
     CapturedFrame(CapturedFrame),
+    RenderedFrame(OffscreenRgbaImage),
     SmokeCaptured { frames: u32 },
 }
 
@@ -277,6 +280,18 @@ where
                 frame: (&frame).into(),
             })?;
             Ok(ScaleSessionOutcome::CapturedFrame(frame))
+        }
+        ScaleSessionMode::RenderFrame => {
+            let (_capture, frame) = start_capture_with_first_frame(
+                GStreamerPipeWireCapture::new(gst),
+                request.capture_timeout,
+            )?;
+            events(ScaleSessionEvent::CaptureFrame {
+                index: 1,
+                frame: (&frame).into(),
+            })?;
+            let image = render_captured_frame(&request, frame, events)?;
+            Ok(ScaleSessionOutcome::RenderedFrame(image))
         }
         ScaleSessionMode::CaptureSmoke { frame_count } => {
             run_capture_smoke(
@@ -582,6 +597,37 @@ fn run_capture_smoke(
         bail!("captured {received}/{frame_count} frames before timeout");
     }
     Ok(())
+}
+
+fn render_captured_frame(
+    request: &ScaleSessionRequest,
+    frame: CapturedFrame,
+    events: &mut impl FnMut(ScaleSessionEvent) -> Result<()>,
+) -> Result<OffscreenRgbaImage> {
+    let input_size = EffectGraphSize::new(frame.width, frame.height);
+    let cpu = captured_frame_to_cpu(frame).map_err(anyhow::Error::msg)?;
+    let plan = plan_scale_effects(&ScalePlanRequest {
+        effects: request.effects.clone(),
+        library: request.library.clone(),
+        input_size,
+        target_size: request.target_size,
+        dxc: request.dxc.clone(),
+        compile_effects: true,
+        validate_pipelines: request.validate_pipelines,
+    })?;
+    events(ScaleSessionEvent::ScalingPlan(plan.summary.clone()))?;
+    events(ScaleSessionEvent::PresenterFilter(plan.presenter_filter))?;
+    if let Some(summary) = plan.compiled_summary.clone() {
+        events(ScaleSessionEvent::CompiledGraph(summary))?;
+    }
+    if let Some(summary) = plan.pipeline_validation.clone() {
+        events(ScaleSessionEvent::ValidatedPipelines(summary))?;
+    }
+    let compiled_graph = plan
+        .compiled_graph
+        .ok_or_else(|| anyhow::anyhow!("render-frame mode did not compile an effect graph"))?;
+    let output = render_compiled_effect_graph_to_buffer(compiled_graph, &cpu)?;
+    output.to_rgba8().map_err(Into::into)
 }
 
 fn start_capture_with_first_frame(

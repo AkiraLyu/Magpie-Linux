@@ -113,6 +113,9 @@ struct ScaleArgs {
     /// Capture one frame to a binary PPM image and exit.
     #[arg(long)]
     capture_frame: Option<PathBuf>,
+    /// Capture one frame, render it through the selected effect graph, write a binary PPM, and exit.
+    #[arg(long)]
+    capture_rendered_frame: Option<PathBuf>,
     /// Timeout for --capture-smoke-frames.
     #[arg(long, default_value_t = 3000)]
     capture_timeout_ms: u64,
@@ -289,6 +292,7 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     let library = EffectLibrary::new(effects_dir);
     let mut effects = resolve_effects(&args, &config)?;
     apply_params(&mut effects, &args.params)?;
+    validate_scale_output_modes(&args)?;
 
     let mut capture = config.capture.clone();
     if let Some(fps_limit) = args.fps_limit {
@@ -383,20 +387,21 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         return Ok(());
     }
 
-    let input_mode = if args.no_input {
-        InputMode::Disabled
-    } else {
-        config.input.clone()
-    };
-
     let mode = if args.capture_frame.is_some() {
         ScaleSessionMode::CaptureFrame
+    } else if args.capture_rendered_frame.is_some() {
+        ScaleSessionMode::RenderFrame
     } else if args.capture_smoke_frames > 0 {
         ScaleSessionMode::CaptureSmoke {
             frame_count: args.capture_smoke_frames,
         }
     } else {
         ScaleSessionMode::Present
+    };
+    let input_mode = if args.no_input || !matches!(&mode, ScaleSessionMode::Present) {
+        InputMode::Disabled
+    } else {
+        config.input.clone()
     };
     let request = ScaleSessionRequest {
         capture,
@@ -419,11 +424,26 @@ async fn scale(args: ScaleArgs) -> Result<()> {
     })
     .await?;
 
-    if let (Some(path), ScaleSessionOutcome::CapturedFrame(frame)) =
-        (args.capture_frame.as_ref(), outcome)
-    {
-        write_captured_frame(path, &frame)?;
-        println!("Captured frame written to {}", path.display());
+    match outcome {
+        ScaleSessionOutcome::CapturedFrame(frame) => {
+            if let Some(path) = args.capture_frame.as_ref() {
+                write_captured_frame(path, &frame)?;
+                println!("Captured frame written to {}", path.display());
+            }
+        }
+        ScaleSessionOutcome::RenderedFrame(image) => {
+            if let Some(path) = args.capture_rendered_frame.as_ref() {
+                write_rendered_frame(path, &image)?;
+                println!(
+                    "Rendered frame written to {} ({}x{}, sha256={})",
+                    path.display(),
+                    image.width,
+                    image.height,
+                    sha256_hex(&image.data)
+                );
+            }
+        }
+        ScaleSessionOutcome::Presented | ScaleSessionOutcome::SmokeCaptured { .. } => {}
     }
     Ok(())
 }
@@ -784,6 +804,23 @@ fn stats_interval(stats_interval_ms: u64) -> Option<Duration> {
 
 fn timeout_from_millis(timeout_ms: u64) -> Option<Duration> {
     (timeout_ms > 0).then(|| Duration::from_millis(timeout_ms))
+}
+
+fn validate_scale_output_modes(args: &ScaleArgs) -> Result<()> {
+    let selected = [
+        args.capture_frame.is_some(),
+        args.capture_rendered_frame.is_some(),
+        args.capture_smoke_frames > 0,
+    ]
+    .into_iter()
+    .filter(|selected| *selected)
+    .count();
+    if selected > 1 {
+        bail!(
+            "--capture-frame, --capture-rendered-frame, and --capture-smoke-frames are mutually exclusive"
+        );
+    }
+    Ok(())
 }
 
 fn handle_scale_session_event(
@@ -1226,6 +1263,11 @@ fn write_captured_frame(path: &Path, frame: &CapturedFrame) -> Result<()> {
     fs::write(path, bytes).with_context(|| format!("writing captured frame to {}", path.display()))
 }
 
+fn write_rendered_frame(path: &Path, image: &OffscreenRgbaImage) -> Result<()> {
+    fs::write(path, image.to_ppm())
+        .with_context(|| format!("writing rendered frame to {}", path.display()))
+}
+
 fn captured_frame_to_ppm(frame: &CapturedFrame) -> Result<Vec<u8>> {
     let FrameData::Cpu(data) = &frame.data else {
         bail!("captured frame is DMABuf-backed; use --no-dmabuf or CPU fallback to export PPM");
@@ -1291,6 +1333,41 @@ mod tests {
     fn timeout_zero_waits_indefinitely() {
         assert_eq!(timeout_from_millis(0), None);
         assert_eq!(timeout_from_millis(250), Some(Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn parses_capture_rendered_frame_scale_arg() {
+        let cli = Cli::try_parse_from(["magpie", "scale", "--capture-rendered-frame", "out.ppm"])
+            .expect("scale args should parse");
+
+        let Command::Scale(args) = cli.command else {
+            panic!("expected scale command");
+        };
+        assert_eq!(
+            args.capture_rendered_frame.as_deref(),
+            Some(Path::new("out.ppm"))
+        );
+        assert!(validate_scale_output_modes(&args).is_ok());
+    }
+
+    #[test]
+    fn rejects_multiple_scale_output_modes() {
+        let cli = Cli::try_parse_from([
+            "magpie",
+            "scale",
+            "--capture-frame",
+            "raw.ppm",
+            "--capture-rendered-frame",
+            "scaled.ppm",
+        ])
+        .expect("scale args should parse");
+
+        let Command::Scale(args) = cli.command else {
+            panic!("expected scale command");
+        };
+        let err = validate_scale_output_modes(&args).expect_err("output modes should conflict");
+
+        assert!(err.to_string().contains("mutually exclusive"));
     }
 
     #[test]
