@@ -120,6 +120,9 @@ struct ScaleArgs {
 
 #[derive(Debug, Args)]
 struct RenderSmokeArgs {
+    /// Render every configured scaling preset instead of one selected graph.
+    #[arg(long)]
+    all_presets: bool,
     /// Use a built-in preset. Defaults to the configured default preset.
     #[arg(long)]
     preset: Option<String>,
@@ -412,6 +415,9 @@ fn render_smoke(args: RenderSmokeArgs) -> Result<()> {
         .clone()
         .unwrap_or(config.effects_dir.clone());
     let library = EffectLibrary::new(effects_dir);
+    if args.all_presets {
+        return render_smoke_all_presets(&args, &config, library);
+    }
     let mut effects = resolve_effects(&args, &config)?;
     apply_params(&mut effects, &args.params)?;
 
@@ -460,6 +466,93 @@ fn render_smoke(args: RenderSmokeArgs) -> Result<()> {
         fs::write(path, image.to_ppm())
             .with_context(|| format!("writing render smoke PPM to {}", path.display()))?;
         println!("Render smoke written to {}", path.display());
+    }
+    Ok(())
+}
+
+fn render_smoke_all_presets(
+    args: &RenderSmokeArgs,
+    config: &Config,
+    library: EffectLibrary,
+) -> Result<()> {
+    validate_all_presets_render_args(args)?;
+
+    println!("Render smoke presets");
+    println!("  effects dir: {}", library.effects_dir().display());
+    println!(
+        "  input: {}x{}",
+        args.input_size.width, args.input_size.height
+    );
+    println!(
+        "  target: {}x{}",
+        args.target_size.width, args.target_size.height
+    );
+
+    let mut rendered = 0usize;
+    for mode in &config.scaling_modes {
+        println!("Preset: {}", mode.name);
+        let plan = plan_scale_effects(&ScalePlanRequest {
+            effects: mode.effects.clone(),
+            library: library.clone(),
+            input_size: args.input_size,
+            target_size: args.target_size,
+            dxc: args.dxc.clone(),
+            compile_effects: true,
+            validate_pipelines: false,
+        })
+        .with_context(|| format!("planning preset `{}`", mode.name))?;
+        print_runtime_scaling_plan("test", &plan.summary);
+        println!("  presenter filter: {:?}", plan.presenter_filter);
+        if let Some(summary) = &plan.compiled_summary {
+            print_compiled_graph_summary(summary);
+        }
+
+        let compiled_graph = plan.compiled_graph.ok_or_else(|| {
+            anyhow::anyhow!("render smoke did not compile preset `{}`", mode.name)
+        })?;
+        let frame = test_cpu_frame(args.input_size);
+        let output = render_compiled_effect_graph_to_buffer(compiled_graph, &frame)
+            .with_context(|| format!("rendering preset `{}`", mode.name))?;
+        let image = output
+            .to_rgba8()
+            .with_context(|| format!("reading preset `{}` output", mode.name))?;
+        verify_render_smoke_expectations(&image, args.expect_size, &[])?;
+        println!(
+            "  rendered: {}x{} {:?} readback stride={} rgba stride={}",
+            output.size.width,
+            output.size.height,
+            output.format,
+            output.bytes_per_row,
+            image.stride
+        );
+        rendered += 1;
+    }
+
+    println!(
+        "Rendered {rendered}/{} configured presets",
+        config.scaling_modes.len()
+    );
+    Ok(())
+}
+
+fn validate_all_presets_render_args(args: &RenderSmokeArgs) -> Result<()> {
+    if args.preset.is_some() {
+        bail!("--all-presets cannot be combined with --preset");
+    }
+    if !args.effects.is_empty() {
+        bail!("--all-presets cannot be combined with --effect");
+    }
+    if !args.params.is_empty() {
+        bail!("--all-presets cannot be combined with --param");
+    }
+    if args.scaling_type.is_some() || args.scale.is_some() {
+        bail!("--all-presets cannot be combined with --scaling-type or --scale");
+    }
+    if args.output.is_some() {
+        bail!("--all-presets cannot write one --output file");
+    }
+    if !args.expected_pixels.is_empty() {
+        bail!("--all-presets cannot use --expect-pixel");
     }
     Ok(())
 }
@@ -1116,6 +1209,7 @@ mod tests {
     fn render_smoke_args_resolve_effect_overrides() {
         let config = Config::default();
         let args = RenderSmokeArgs {
+            all_presets: false,
             preset: None,
             effects: vec!["Nearest".to_string()],
             params: Vec::new(),
@@ -1136,6 +1230,32 @@ mod tests {
         assert_eq!(effects[0].name, "Nearest");
         assert_eq!(effects[0].scaling_type, ScalingType::Normal);
         assert_eq!(effects[0].scale, (2.0, 2.0));
+    }
+
+    #[test]
+    fn all_preset_render_smoke_rejects_single_graph_options() {
+        let mut args = RenderSmokeArgs {
+            all_presets: true,
+            preset: None,
+            effects: Vec::new(),
+            params: Vec::new(),
+            scaling_type: None,
+            scale: None,
+            input_size: EffectGraphSize::new(2, 2),
+            target_size: EffectGraphSize::new(4, 4),
+            effects_dir: None,
+            dxc: PathBuf::from("dxc"),
+            output: None,
+            expect_size: None,
+            expected_pixels: Vec::new(),
+        };
+
+        assert!(validate_all_presets_render_args(&args).is_ok());
+        args.effects.push("Nearest".to_string());
+        assert!(validate_all_presets_render_args(&args).is_err());
+        args.effects.clear();
+        args.output = Some(PathBuf::from("out.ppm"));
+        assert!(validate_all_presets_render_args(&args).is_err());
     }
 
     #[test]
