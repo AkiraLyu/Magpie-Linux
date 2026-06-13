@@ -1547,6 +1547,7 @@ pub struct PresenterOptions {
     pub filter: PresenterFilter,
     pub effect_graph: Option<CompiledEffectGraph>,
     pub effect_graph_builder: Option<EffectGraphBuilder>,
+    pub software_cursor: bool,
 }
 
 impl PresenterOptions {
@@ -1558,6 +1559,7 @@ impl PresenterOptions {
             filter: PresenterFilter::Linear,
             effect_graph: None,
             effect_graph_builder: None,
+            software_cursor: false,
         }
     }
 
@@ -1581,6 +1583,11 @@ impl PresenterOptions {
         self.effect_graph_builder = Some(Arc::new(builder));
         self
     }
+
+    pub fn with_software_cursor(mut self, enabled: bool) -> Self {
+        self.software_cursor = enabled;
+        self
+    }
 }
 
 impl std::fmt::Debug for PresenterOptions {
@@ -1590,6 +1597,7 @@ impl std::fmt::Debug for PresenterOptions {
             .field("width", &self.width)
             .field("height", &self.height)
             .field("filter", &self.filter)
+            .field("software_cursor", &self.software_cursor)
             .field("effect_graph", &self.effect_graph)
             .field(
                 "effect_graph_builder",
@@ -2184,6 +2192,27 @@ mod tests {
     }
 
     #[test]
+    fn presenter_options_can_enable_software_cursor() {
+        let options = PresenterOptions::new("Test", EffectGraphSize::new(640, 360))
+            .with_software_cursor(true);
+
+        assert!(options.software_cursor);
+    }
+
+    #[test]
+    fn presenter_uniform_packs_cursor_state() {
+        let bytes = presenter_uniform_bytes(PresenterFilter::Bicubic, Some((12.5, 24.25)), true);
+
+        assert_eq!(u32::from_ne_bytes(bytes[0..4].try_into().unwrap()), 2);
+        assert_eq!(u32::from_ne_bytes(bytes[4..8].try_into().unwrap()), 1);
+        assert_eq!(f32::from_ne_bytes(bytes[8..12].try_into().unwrap()), 12.5);
+        assert_eq!(f32::from_ne_bytes(bytes[12..16].try_into().unwrap()), 24.25);
+
+        let hidden = presenter_uniform_bytes(PresenterFilter::Linear, None, true);
+        assert_eq!(u32::from_ne_bytes(hidden[4..8].try_into().unwrap()), 0);
+    }
+
+    #[test]
     fn calculates_offscreen_readback_row_layout() {
         assert_eq!(
             texture_format_bytes_per_pixel(wgpu::TextureFormat::Rgba32Float),
@@ -2629,6 +2658,7 @@ where
                 );
             }
             winit::event::WindowEvent::CursorMoved { position, .. } => {
+                presenter.set_cursor_position(Some((position.x as f32, position.y as f32)));
                 self.emit_input(
                     event_loop,
                     PresenterInputEvent::PointerMoved {
@@ -2636,6 +2666,9 @@ where
                         y: position.y,
                     },
                 );
+            }
+            winit::event::WindowEvent::CursorLeft { .. } => {
+                presenter.set_cursor_position(None);
             }
             winit::event::WindowEvent::MouseInput { state, button, .. } => {
                 self.emit_input(
@@ -2749,10 +2782,13 @@ struct WgpuCpuPresenter {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    blit_filter: PresenterFilter,
     filter_buffer: wgpu::Buffer,
     effect_executor: Option<EffectGraphExecutor>,
     effect_graph_builder: Option<EffectGraphBuilder>,
     uploaded: Option<UploadedFrame>,
+    software_cursor: bool,
+    cursor_position: Option<(f32, f32)>,
 }
 
 impl WgpuCpuPresenter {
@@ -2769,6 +2805,7 @@ impl WgpuCpuPresenter {
                 .create_window(attributes)
                 .map_err(|err| RenderError::Window(err.to_string()))?,
         );
+        window.set_cursor_visible(!options.software_cursor);
 
         let use_effect_graph =
             options.effect_graph.is_some() || options.effect_graph_builder.is_some();
@@ -2910,17 +2947,18 @@ impl WgpuCpuPresenter {
             mipmap_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
-        let filter_uniform = filter_uniform_bytes(if use_effect_graph {
+        let filter = if use_effect_graph {
             PresenterFilter::Nearest
         } else {
             options.filter
-        });
+        };
+        let filter_uniform = presenter_uniform_bytes(filter, None, false);
         let filter_buffer = {
             use wgpu::util::DeviceExt;
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("magpie-presenter-filter"),
                 contents: &filter_uniform,
-                usage: wgpu::BufferUsages::UNIFORM,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             })
         };
         let effect_executor = options
@@ -2938,11 +2976,18 @@ impl WgpuCpuPresenter {
             pipeline,
             bind_group_layout,
             sampler,
+            blit_filter: filter,
             filter_buffer,
             effect_executor,
             effect_graph_builder: options.effect_graph_builder.clone(),
             uploaded: None,
+            software_cursor: options.software_cursor,
+            cursor_position: None,
         })
+    }
+
+    fn set_cursor_position(&mut self, position: Option<(f32, f32)>) {
+        self.cursor_position = position;
     }
 
     fn resize(&mut self, size: winit::dpi::PhysicalSize<u32>) {
@@ -2980,6 +3025,11 @@ impl WgpuCpuPresenter {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("magpie-presenter-encoder"),
             });
+        self.queue.write_buffer(
+            &self.filter_buffer,
+            0,
+            &presenter_uniform_bytes(self.blit_filter, self.cursor_position, self.software_cursor),
+        );
         let source_bind_group = if let Some(uploaded) = &self.uploaded {
             let source_view = if let Some(effect_executor) = &mut self.effect_executor {
                 let input_size = EffectGraphSize::new(uploaded.width, uploaded.height);
@@ -3169,15 +3219,27 @@ fn validate_cpu_frame(frame: &CpuFrame) -> Result<(), RenderError> {
     Ok(())
 }
 
-fn filter_uniform_bytes(filter: PresenterFilter) -> [u8; 16] {
+fn presenter_uniform_bytes(
+    filter: PresenterFilter,
+    cursor_position: Option<(f32, f32)>,
+    software_cursor: bool,
+) -> [u8; 16] {
     let mut bytes = [0u8; 16];
     bytes[0..4].copy_from_slice(&filter.shader_mode().to_ne_bytes());
+    let cursor_visible = u32::from(software_cursor && cursor_position.is_some());
+    bytes[4..8].copy_from_slice(&cursor_visible.to_ne_bytes());
+    let (cursor_x, cursor_y) = cursor_position.unwrap_or((0.0, 0.0));
+    bytes[8..12].copy_from_slice(&cursor_x.to_ne_bytes());
+    bytes[12..16].copy_from_slice(&cursor_y.to_ne_bytes());
     bytes
 }
 
 const BLIT_SHADER: &str = r#"
 struct FilterUniform {
     mode: u32,
+    cursor_visible: u32,
+    cursor_x: f32,
+    cursor_y: f32,
 };
 
 struct VertexOutput {
@@ -3254,15 +3316,44 @@ fn sample_bicubic(uv: vec2<f32>) -> vec4<f32> {
     return color / max(total, 0.00001);
 }
 
+fn cursor_mask(p: vec2<f32>, expand: f32) -> bool {
+    let blade = p.y >= -expand &&
+        p.y <= 19.0 + expand &&
+        p.x >= -expand &&
+        p.x <= p.y * 0.55 + 3.0 + expand;
+    let shaft = p.y >= 12.0 - expand &&
+        p.y <= 23.0 + expand &&
+        p.x >= 4.0 - expand &&
+        p.x <= 9.0 + expand;
+    return blade || shaft;
+}
+
+fn apply_cursor(color: vec4<f32>, pixel: vec2<f32>) -> vec4<f32> {
+    if (filter_uniform.cursor_visible == 0u) {
+        return color;
+    }
+
+    let p = pixel - vec2<f32>(filter_uniform.cursor_x, filter_uniform.cursor_y);
+    if (cursor_mask(p, 1.5)) {
+        if (cursor_mask(p, 0.0)) {
+            return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+        }
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    return color;
+}
+
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    var color: vec4<f32>;
     if (filter_uniform.mode == 0u) {
-        return sample_nearest(input.uv);
+        color = sample_nearest(input.uv);
+    } else if (filter_uniform.mode == 2u) {
+        color = sample_bicubic(input.uv);
+    } else {
+        color = textureSample(source_texture, source_sampler, input.uv);
     }
-    if (filter_uniform.mode == 2u) {
-        return sample_bicubic(input.uv);
-    }
-    return textureSample(source_texture, source_sampler, input.uv);
+    return apply_cursor(color, input.position.xy);
 }
 "#;
 

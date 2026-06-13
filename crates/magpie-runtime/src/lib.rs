@@ -4,7 +4,8 @@ use magpie_capture::{
     PixelFormat,
 };
 use magpie_core::{
-    CaptureOptions, CaptureSourcePolicy, EffectGraphSize, EffectLibrary, EffectOption, InputMode,
+    CaptureOptions, CaptureSourcePolicy, CursorMode, EffectGraphSize, EffectLibrary, EffectOption,
+    InputMode,
 };
 use magpie_portal::{
     InputMapper, KeyState, PointerButtonState, PointerPosition, PortalClient, PortalInput,
@@ -405,8 +406,10 @@ async fn run_present_session(
         update_source_size_from_frames: update_input_source_size,
     });
 
+    let draw_software_cursor = !matches!(request.capture.cursor_mode, CursorMode::Embedded);
     let presenter_options = PresenterOptions::new(request.window_title, graph.final_size)
         .with_filter(presenter_filter)
+        .with_software_cursor(draw_software_cursor)
         .with_effect_graph(compiled_graph)
         .with_effect_graph_builder(runtime_effect_graph_builder(
             request.library,
