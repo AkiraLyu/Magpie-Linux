@@ -698,16 +698,18 @@ fn run_presenter(
     stats_interval: Option<Duration>,
 ) -> Result<()> {
     let mut stats = CaptureStats::new(stats_interval);
+    let input_mapper_for_frames = input_mapper.clone();
+    let input_mapper_for_events = input_mapper;
     run_cpu_frame_presenter_with_input(
         options,
         move || {
             if let Some(frame) = first_frame.take() {
-                record_captured_frame(&mut stats, &input_mapper, &frame)?;
+                record_captured_frame(&mut stats, &input_mapper_for_frames, &frame)?;
                 return captured_frame_to_cpu(frame).map(Some);
             }
             match capture.next_frame() {
                 Ok(Some(frame)) => {
-                    record_captured_frame(&mut stats, &input_mapper, &frame)?;
+                    record_captured_frame(&mut stats, &input_mapper_for_frames, &frame)?;
                     captured_frame_to_cpu(frame).map(Some)
                 }
                 Ok(None) => {
@@ -718,6 +720,9 @@ fn run_presenter(
             }
         },
         move |event| {
+            if update_input_mapper_from_presenter_event(&input_mapper_for_events, &event)? {
+                return Ok(());
+            }
             if let Some(input_tx) = &input_tx {
                 input_tx
                     .send(event)
@@ -735,6 +740,23 @@ type SharedInputMapper = Arc<Mutex<InputMapper>>;
 struct RuntimeInputMapper {
     mapper: SharedInputMapper,
     update_source_size_from_frames: bool,
+}
+
+fn update_input_mapper_from_presenter_event(
+    input_mapper: &Option<RuntimeInputMapper>,
+    event: &PresenterInputEvent,
+) -> std::result::Result<bool, String> {
+    let PresenterInputEvent::Resized { width, height } = event else {
+        return Ok(false);
+    };
+    if let Some(input_mapper) = input_mapper {
+        input_mapper
+            .mapper
+            .lock()
+            .map_err(|_| "input mapper lock poisoned".to_string())?
+            .dest_size = (u32::max(*width, 1), u32::max(*height, 1));
+    }
+    Ok(true)
 }
 
 fn record_captured_frame(
@@ -803,6 +825,7 @@ async fn forward_input_event(
     event: PresenterInputEvent,
 ) -> std::result::Result<(), magpie_portal::PortalError> {
     match event {
+        PresenterInputEvent::Resized { .. } => Ok(()),
         PresenterInputEvent::PointerMoved { x, y } => {
             let position = mapper.dest_to_source(PointerPosition { x, y });
             input.pointer_position(position).await
@@ -1335,6 +1358,61 @@ mod tests {
             None,
             Some([10, 20, 400, 300])
         ));
+    }
+
+    #[test]
+    fn input_mapping_updates_destination_size_after_presenter_resize() {
+        let mapper = Arc::new(Mutex::new(InputMapper {
+            source_size: (640, 360),
+            source_origin: (0, 0),
+            dest_size: (1280, 720),
+        }));
+        let runtime_mapper = Some(RuntimeInputMapper {
+            mapper: mapper.clone(),
+            update_source_size_from_frames: false,
+        });
+
+        let updated = update_input_mapper_from_presenter_event(
+            &runtime_mapper,
+            &PresenterInputEvent::Resized {
+                width: 1920,
+                height: 1080,
+            },
+        )
+        .expect("resize should update mapper");
+
+        assert!(updated);
+        assert_eq!(mapper.lock().unwrap().dest_size, (1920, 1080));
+        let position = mapper
+            .lock()
+            .unwrap()
+            .dest_to_source(PointerPosition { x: 960.0, y: 540.0 });
+        assert!((position.x - 960.0 / 1919.0 * 639.0).abs() < f64::EPSILON);
+        assert!((position.y - 540.0 / 1079.0 * 359.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn input_mapping_clamps_zero_presenter_resize() {
+        let mapper = Arc::new(Mutex::new(InputMapper {
+            source_size: (640, 360),
+            source_origin: (0, 0),
+            dest_size: (1280, 720),
+        }));
+        let runtime_mapper = Some(RuntimeInputMapper {
+            mapper: mapper.clone(),
+            update_source_size_from_frames: false,
+        });
+
+        update_input_mapper_from_presenter_event(
+            &runtime_mapper,
+            &PresenterInputEvent::Resized {
+                width: 0,
+                height: 0,
+            },
+        )
+        .expect("zero resize should clamp mapper");
+
+        assert_eq!(mapper.lock().unwrap().dest_size, (1, 1));
     }
 
     #[derive(Debug, Default)]

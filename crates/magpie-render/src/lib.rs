@@ -1634,6 +1634,10 @@ pub enum PresenterMouseButton {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PresenterInputEvent {
+    Resized {
+        width: u32,
+        height: u32,
+    },
     PointerMoved {
         x: f64,
         y: f64,
@@ -2614,7 +2618,16 @@ where
 
         match event {
             winit::event::WindowEvent::CloseRequested => event_loop.exit(),
-            winit::event::WindowEvent::Resized(size) => presenter.resize(size),
+            winit::event::WindowEvent::Resized(size) => {
+                presenter.resize(size);
+                self.emit_input(
+                    event_loop,
+                    PresenterInputEvent::Resized {
+                        width: size.width,
+                        height: size.height,
+                    },
+                );
+            }
             winit::event::WindowEvent::CursorMoved { position, .. } => {
                 self.emit_input(
                     event_loop,
