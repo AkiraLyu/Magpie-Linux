@@ -545,6 +545,7 @@ fn render_smoke_all_presets(
             output.bytes_per_row,
             image.stride
         );
+        println!("  sha256: {}", sha256_hex(&image.data));
         rendered += 1;
     }
 
