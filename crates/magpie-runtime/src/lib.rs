@@ -82,6 +82,9 @@ pub enum ScaleSessionEvent {
     },
     InputForwardingEnabled,
     PortalSession(PortalSessionSummary),
+    NonWindowSource {
+        source_type: PortalSourceType,
+    },
     GStreamerPipeline(String),
     CaptureFrame {
         index: u32,
@@ -235,6 +238,11 @@ where
         session_future.await?
     };
     events(ScaleSessionEvent::PortalSession((&session).into()))?;
+    if session.stream.source_type != PortalSourceType::Window {
+        events(ScaleSessionEvent::NonWindowSource {
+            source_type: session.stream.source_type,
+        })?;
+    }
 
     let stream_size = session.stream.size;
     validate_capture_region(stream_size, request.capture.crop)?;

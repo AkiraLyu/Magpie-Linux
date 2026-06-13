@@ -693,6 +693,11 @@ fn handle_scale_session_event(
                 println!("  restore token: refreshed in {}", config_path.display());
             }
         }
+        ScaleSessionEvent::NonWindowSource { source_type } => {
+            eprintln!(
+                "portal returned a {source_type:?} stream; window source was requested, but the backend may expose monitor streams for RemoteDesktop sessions"
+            );
+        }
         ScaleSessionEvent::GStreamerPipeline(description) => {
             println!("GStreamer pipeline: {description}");
         }
