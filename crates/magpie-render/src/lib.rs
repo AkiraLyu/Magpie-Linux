@@ -59,6 +59,8 @@ pub enum RenderError {
     InvalidFrame(String),
     #[error("failed to read back rendered texture: {0}")]
     Readback(String),
+    #[error("failed to write presenter screenshot: {0}")]
+    Screenshot(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1578,6 +1580,8 @@ pub struct PresenterOptions {
     pub effect_graph_builder: Option<EffectGraphBuilder>,
     pub software_cursor: bool,
     pub window_mode: PresenterWindowMode,
+    pub screenshot_dir: Option<PathBuf>,
+    pub screenshot_on_start: bool,
 }
 
 impl PresenterOptions {
@@ -1591,6 +1595,8 @@ impl PresenterOptions {
             effect_graph_builder: None,
             software_cursor: false,
             window_mode: PresenterWindowMode::Windowed,
+            screenshot_dir: None,
+            screenshot_on_start: false,
         }
     }
 
@@ -1624,6 +1630,16 @@ impl PresenterOptions {
         self.window_mode = window_mode;
         self
     }
+
+    pub fn with_screenshot_dir(mut self, screenshot_dir: impl Into<PathBuf>) -> Self {
+        self.screenshot_dir = Some(screenshot_dir.into());
+        self
+    }
+
+    pub fn with_screenshot_on_start(mut self, enabled: bool) -> Self {
+        self.screenshot_on_start = enabled;
+        self
+    }
 }
 
 impl std::fmt::Debug for PresenterOptions {
@@ -1635,6 +1651,8 @@ impl std::fmt::Debug for PresenterOptions {
             .field("filter", &self.filter)
             .field("software_cursor", &self.software_cursor)
             .field("window_mode", &self.window_mode)
+            .field("screenshot_dir", &self.screenshot_dir)
+            .field("screenshot_on_start", &self.screenshot_on_start)
             .field("effect_graph", &self.effect_graph)
             .field(
                 "effect_graph_builder",
@@ -2055,7 +2073,10 @@ fn dxc_compat_source(source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::HashMap, path::PathBuf};
+    use std::{
+        collections::HashMap,
+        path::{Path, PathBuf},
+    };
 
     #[test]
     fn rewrites_jinc_vector_ternary_for_dxc() {
@@ -2256,6 +2277,27 @@ mod tests {
         assert_eq!(
             options.window_mode,
             PresenterWindowMode::BorderlessFullscreen
+        );
+    }
+
+    #[test]
+    fn presenter_options_can_enable_screenshot_dir() {
+        let options = PresenterOptions::new("Test", EffectGraphSize::new(640, 360))
+            .with_screenshot_dir("/tmp/magpie-shots")
+            .with_screenshot_on_start(true);
+
+        assert_eq!(
+            options.screenshot_dir.as_deref(),
+            Some(Path::new("/tmp/magpie-shots"))
+        );
+        assert!(options.screenshot_on_start);
+    }
+
+    #[test]
+    fn screenshot_file_names_are_stable() {
+        assert_eq!(
+            screenshot_file_path(Path::new("/tmp/magpie-shots"), 7),
+            PathBuf::from("/tmp/magpie-shots/magpie-screenshot-000007.ppm")
         );
     }
 
@@ -2755,6 +2797,9 @@ where
                 self.emit_input(event_loop, PresenterInputEvent::MouseWheel { dx, dy });
             }
             winit::event::WindowEvent::KeyboardInput { event, .. } => {
+                if self.handle_local_keyboard(event_loop, &event) {
+                    return;
+                }
                 if !event.repeat {
                     self.emit_input(
                         event_loop,
@@ -2811,6 +2856,28 @@ where
             event_loop.exit();
         }
     }
+
+    fn handle_local_keyboard(
+        &mut self,
+        _event_loop: &winit::event_loop::ActiveEventLoop,
+        event: &winit::event::KeyEvent,
+    ) -> bool {
+        if event.repeat || event.state != winit::event::ElementState::Pressed {
+            return false;
+        }
+        let Some(presenter) = &mut self.presenter else {
+            return false;
+        };
+        if matches!(
+            event.physical_key,
+            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::F12)
+        ) && presenter.screenshots_enabled()
+        {
+            presenter.request_screenshot();
+            return true;
+        }
+        false
+    }
 }
 
 fn convert_button_state(state: winit::event::ElementState) -> PresenterButtonState {
@@ -2863,6 +2930,9 @@ struct WgpuCpuPresenter {
     uploaded: Option<UploadedFrame>,
     software_cursor: bool,
     cursor_position: Option<(f32, f32)>,
+    screenshot_dir: Option<PathBuf>,
+    screenshot_counter: u64,
+    screenshot_requested: bool,
 }
 
 impl WgpuCpuPresenter {
@@ -3064,7 +3134,18 @@ impl WgpuCpuPresenter {
             uploaded: None,
             software_cursor: options.software_cursor,
             cursor_position: None,
+            screenshot_dir: options.screenshot_dir.clone(),
+            screenshot_counter: 0,
+            screenshot_requested: options.screenshot_on_start && options.screenshot_dir.is_some(),
         })
+    }
+
+    fn screenshots_enabled(&self) -> bool {
+        self.screenshot_dir.is_some()
+    }
+
+    fn request_screenshot(&mut self) {
+        self.screenshot_requested = true;
     }
 
     fn set_cursor_position(&mut self, position: Option<(f32, f32)>) {
@@ -3112,8 +3193,10 @@ impl WgpuCpuPresenter {
             0,
             &presenter_uniform_bytes(self.blit_filter, self.cursor_position, self.software_cursor),
         );
+        let screenshot_path = self.take_pending_screenshot_path();
+        let mut screenshot = None;
         let source_bind_group = if let Some(uploaded) = &self.uploaded {
-            let source_view = if let Some(effect_executor) = &mut self.effect_executor {
+            let source = if let Some(effect_executor) = &mut self.effect_executor {
                 let input_size = EffectGraphSize::new(uploaded.width, uploaded.height);
                 let output = effect_executor.dispatch(
                     &self.device,
@@ -3122,16 +3205,33 @@ impl WgpuCpuPresenter {
                     &uploaded.view,
                     input_size,
                 )?;
-                output.view
+                PresentedTexture {
+                    texture: output.texture,
+                    view: output.view,
+                    size: output.size,
+                }
             } else {
-                &uploaded.view
+                PresentedTexture {
+                    texture: &uploaded.texture,
+                    view: &uploaded.view,
+                    size: EffectGraphSize::new(uploaded.width, uploaded.height),
+                }
             };
+            if let Some(path) = screenshot_path {
+                screenshot = Some(prepare_presenter_screenshot(
+                    &self.device,
+                    &mut encoder,
+                    source.texture,
+                    source.size,
+                    path,
+                )?);
+            }
             Some(create_blit_bind_group(
                 &self.device,
                 &self.bind_group_layout,
                 &self.sampler,
                 &self.filter_buffer,
-                source_view,
+                source.view,
             ))
         } else {
             None
@@ -3163,6 +3263,9 @@ impl WgpuCpuPresenter {
 
         self.queue.submit([encoder.finish()]);
         surface_texture.present();
+        if let Some(screenshot) = screenshot {
+            write_presenter_screenshot(&self.device, screenshot)?;
+        }
         Ok(())
     }
 
@@ -3184,6 +3287,16 @@ impl WgpuCpuPresenter {
 
     fn render_target_size(&self) -> EffectGraphSize {
         EffectGraphSize::new(self.config.width.max(1), self.config.height.max(1))
+    }
+
+    fn take_pending_screenshot_path(&mut self) -> Option<PathBuf> {
+        if !self.screenshot_requested {
+            return None;
+        }
+        self.screenshot_requested = false;
+        let dir = self.screenshot_dir.as_ref()?;
+        self.screenshot_counter += 1;
+        Some(screenshot_file_path(dir, self.screenshot_counter))
     }
 
     fn upload_frame(&mut self, frame: &CpuFrame) -> Result<(), RenderError> {
@@ -3211,7 +3324,9 @@ impl WgpuCpuPresenter {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -3254,6 +3369,119 @@ struct UploadedFrame {
     format: wgpu::TextureFormat,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+}
+
+struct PresentedTexture<'a> {
+    texture: &'a wgpu::Texture,
+    view: &'a wgpu::TextureView,
+    size: EffectGraphSize,
+}
+
+struct PendingScreenshot {
+    path: PathBuf,
+    buffer: wgpu::Buffer,
+    size: EffectGraphSize,
+    format: wgpu::TextureFormat,
+    bytes_per_row: u32,
+    unpadded_bytes_per_row: u32,
+}
+
+fn prepare_presenter_screenshot(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    size: EffectGraphSize,
+    path: PathBuf,
+) -> Result<PendingScreenshot, RenderError> {
+    let bytes_per_pixel = texture_format_bytes_per_pixel(texture.format()).ok_or_else(|| {
+        RenderError::Screenshot(format!(
+            "texture format {:?} is not supported for presenter screenshots",
+            texture.format()
+        ))
+    })?;
+    let unpadded_bytes_per_row = size
+        .width
+        .checked_mul(bytes_per_pixel)
+        .ok_or_else(|| RenderError::Screenshot("screenshot row size overflowed".to_string()))?;
+    let bytes_per_row = align_copy_bytes_per_row(unpadded_bytes_per_row);
+    let output_size = (bytes_per_row as u64)
+        .checked_mul(size.height as u64)
+        .ok_or_else(|| RenderError::Screenshot("screenshot buffer size overflowed".to_string()))?;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("magpie-presenter-screenshot-readback"),
+        size: output_size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(size.height),
+            },
+        },
+        wgpu::Extent3d {
+            width: size.width,
+            height: size.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    Ok(PendingScreenshot {
+        path,
+        buffer,
+        size,
+        format: texture.format(),
+        bytes_per_row,
+        unpadded_bytes_per_row,
+    })
+}
+
+fn write_presenter_screenshot(
+    device: &wgpu::Device,
+    screenshot: PendingScreenshot,
+) -> Result<(), RenderError> {
+    let slice = screenshot.buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    device
+        .poll(wgpu::PollType::Wait)
+        .map_err(|err| RenderError::Screenshot(err.to_string()))?;
+    rx.recv()
+        .map_err(|err| RenderError::Screenshot(err.to_string()))?
+        .map_err(|err| RenderError::Screenshot(format!("{err:?}")))?;
+    let mapped = slice.get_mapped_range();
+    let data = mapped.to_vec();
+    drop(mapped);
+    screenshot.buffer.unmap();
+
+    let output = OffscreenRenderOutput {
+        size: screenshot.size,
+        format: screenshot.format,
+        bytes_per_row: screenshot.bytes_per_row,
+        unpadded_bytes_per_row: screenshot.unpadded_bytes_per_row,
+        data,
+    };
+    let ppm = output.to_rgba8()?.to_ppm();
+    if let Some(parent) = screenshot.path.parent() {
+        fs::create_dir_all(parent).map_err(|err| RenderError::Screenshot(err.to_string()))?;
+    }
+    fs::write(&screenshot.path, ppm).map_err(|err| RenderError::Screenshot(err.to_string()))?;
+    eprintln!("screenshot written to {}", screenshot.path.display());
+    Ok(())
+}
+
+fn screenshot_file_path(dir: &Path, index: u64) -> PathBuf {
+    dir.join(format!("magpie-screenshot-{index:06}.ppm"))
 }
 
 fn create_blit_bind_group(

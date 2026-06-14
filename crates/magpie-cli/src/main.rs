@@ -68,6 +68,12 @@ struct ScaleArgs {
     /// Open the presenter as a borderless fullscreen window.
     #[arg(long)]
     fullscreen: bool,
+    /// Directory for F12 presenter screenshots.
+    #[arg(long)]
+    screenshot_dir: Option<PathBuf>,
+    /// Write one presenter screenshot after the first rendered frame.
+    #[arg(long)]
+    screenshot_on_start: bool,
     /// Override the effects directory.
     #[arg(long)]
     effects_dir: Option<PathBuf>,
@@ -330,6 +336,12 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         PresenterWindowMode::Windowed
     };
     println!("  window mode: {window_mode:?}");
+    if let Some(screenshot_dir) = &args.screenshot_dir {
+        println!("  screenshots: {} (F12)", screenshot_dir.display());
+        if args.screenshot_on_start {
+            println!("  screenshot on start: enabled");
+        }
+    }
     if let Some(fps_limit) = capture.fps_limit {
         println!("  fps limit: {fps_limit}");
     }
@@ -417,6 +429,8 @@ async fn scale(args: ScaleArgs) -> Result<()> {
         stats_interval: stats_interval(args.stats_interval_ms),
         window_title: "Magpie Linux".to_string(),
         window_mode,
+        screenshot_dir: args.screenshot_dir.clone(),
+        screenshot_on_start: args.screenshot_on_start,
         mode,
     };
     let outcome = run_scale_session(request, |event| {
@@ -819,6 +833,12 @@ fn validate_scale_output_modes(args: &ScaleArgs) -> Result<()> {
         bail!(
             "--capture-frame, --capture-rendered-frame, and --capture-smoke-frames are mutually exclusive"
         );
+    }
+    if selected > 0 && args.screenshot_dir.is_some() {
+        bail!("--screenshot-dir is only available while the presenter is running");
+    }
+    if args.screenshot_on_start && args.screenshot_dir.is_none() {
+        bail!("--screenshot-on-start requires --screenshot-dir");
     }
     Ok(())
 }
@@ -1351,6 +1371,21 @@ mod tests {
     }
 
     #[test]
+    fn parses_screenshot_dir_scale_arg() {
+        let cli = Cli::try_parse_from(["magpie", "scale", "--screenshot-dir", "/tmp/shots"])
+            .expect("scale args should parse");
+
+        let Command::Scale(args) = cli.command else {
+            panic!("expected scale command");
+        };
+        assert_eq!(
+            args.screenshot_dir.as_deref(),
+            Some(Path::new("/tmp/shots"))
+        );
+        assert!(validate_scale_output_modes(&args).is_ok());
+    }
+
+    #[test]
     fn rejects_multiple_scale_output_modes() {
         let cli = Cli::try_parse_from([
             "magpie",
@@ -1368,6 +1403,40 @@ mod tests {
         let err = validate_scale_output_modes(&args).expect_err("output modes should conflict");
 
         assert!(err.to_string().contains("mutually exclusive"));
+    }
+
+    #[test]
+    fn rejects_screenshot_dir_with_one_shot_output() {
+        let cli = Cli::try_parse_from([
+            "magpie",
+            "scale",
+            "--capture-rendered-frame",
+            "scaled.ppm",
+            "--screenshot-dir",
+            "/tmp/shots",
+        ])
+        .expect("scale args should parse");
+
+        let Command::Scale(args) = cli.command else {
+            panic!("expected scale command");
+        };
+        let err =
+            validate_scale_output_modes(&args).expect_err("screenshot dir should need presenter");
+
+        assert!(err.to_string().contains("presenter"));
+    }
+
+    #[test]
+    fn rejects_screenshot_on_start_without_screenshot_dir() {
+        let cli = Cli::try_parse_from(["magpie", "scale", "--screenshot-on-start"])
+            .expect("scale args should parse");
+
+        let Command::Scale(args) = cli.command else {
+            panic!("expected scale command");
+        };
+        let err = validate_scale_output_modes(&args).expect_err("screenshot-on-start needs a dir");
+
+        assert!(err.to_string().contains("--screenshot-dir"));
     }
 
     #[test]

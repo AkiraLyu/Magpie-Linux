@@ -43,6 +43,8 @@ pub struct ScaleSessionRequest {
     pub stats_interval: Option<Duration>,
     pub window_title: String,
     pub window_mode: PresenterWindowMode,
+    pub screenshot_dir: Option<PathBuf>,
+    pub screenshot_on_start: bool,
     pub mode: ScaleSessionMode,
 }
 
@@ -434,6 +436,12 @@ async fn run_present_session(
             request.effects,
             graph_compiler,
         ));
+    let presenter_options = if let Some(screenshot_dir) = request.screenshot_dir {
+        presenter_options.with_screenshot_dir(screenshot_dir)
+    } else {
+        presenter_options
+    }
+    .with_screenshot_on_start(request.screenshot_on_start);
 
     run_presenter(
         capture,
