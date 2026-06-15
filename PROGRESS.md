@@ -90,10 +90,10 @@ Current unit-test count by crate:
 - `magpie-cli`: 21
 - `magpie-core`: 10
 - `magpie-portal`: 8
-- `magpie-render`: 26
+- `magpie-render`: 27
 - `magpie-runtime`: 19
 
-Total current unit tests: 92.
+Total current unit tests: 93.
 
 ### Real portal/render validation
 
@@ -111,7 +111,22 @@ Observed result on KDE Wayland:
 - Scaling plan was `1435x941 -> 1098x720` through Lanczos, then auto Bicubic to `1280x720`.
 - Presenter screenshot was written to `/tmp/magpie-window-scale-shots/magpie-screenshot-000001.ppm`.
 - The screenshot dimensions were `1280x720`.
-- A black/white grid artifact is visible in the captured/rendered output and remains under active debugging.
+- The initial black/white grid artifact was traced to the Linux PS-style shader entrypoint writing only one 8x8 quadrant of each 16x16 workgroup. The entrypoint now matches upstream Magpie by writing all four 8x8 quadrants.
+
+Verified command after the PS-style entrypoint fix:
+
+```text
+cargo run -p magpie-cli -- scale --preset Lanczos --capture-rendered-frame /tmp/magpie-grid-debug/rendered-lanczos-same-fixed.ppm --target-size 1435x941 --require-window-source --no-input --no-dmabuf --ignore-restore-token --portal-timeout-ms 90000 --capture-timeout-ms 8000
+```
+
+Observed result on KDE Wayland:
+
+- The ScreenCast-only path returned a `Window` stream.
+- GStreamer captured `1435x941 RGBA8`.
+- Lanczos rendered at equal size, `1435x941 -> 1435x941`.
+- Output was written to `/tmp/magpie-grid-debug/rendered-lanczos-same-fixed.ppm`.
+- Output SHA-256: `623b91793a9750c4882a9b4bbbd0a1226cdbacd92a77a2eecea82cbb32b3979b`.
+- Pixel sampling and visual inspection of `/tmp/magpie-grid-debug/rendered-lanczos-same-fixed.png` show the grid artifact is gone.
 
 Verified command:
 

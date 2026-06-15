@@ -2100,6 +2100,27 @@ mod tests {
     }
 
     #[test]
+    fn ps_style_entrypoint_covers_the_full_16x16_block() {
+        let desc = EffectLibrary::new(effects_dir())
+            .load("Bilinear")
+            .expect("Bilinear should parse");
+
+        let sources = generate_pass_sources(
+            &desc,
+            ShaderGenerationOptions {
+                fp16: false,
+                inline_params: false,
+            },
+        )
+        .expect("shader source should generate");
+
+        let source = &sources[0].source;
+        assert!(source.contains("uint2 gxy = (gid.xy << 4u) + Rmp8x8(tid.x);"));
+        assert!(source.contains("float2 step = 8 * __outputPt;"));
+        assert_eq!(source.matches("OUTPUT[gxy] = Pass1(pos);").count(), 4);
+    }
+
+    #[test]
     fn packs_effect_constants_like_magpie_cb1() {
         let node = test_compiled_node(HashMap::from([
             ("sharpness".to_string(), 0.75),
@@ -2693,7 +2714,7 @@ fn append_entrypoint(
                 )
             };
             result.push_str(&format!(
-                "[numthreads(64, 1, 1)]\nvoid __M(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID) {{\n\tuint2 gxy = (gid.xy << 4u) + Rmp8x8(tid.x);\n\tif (gxy.x >= {size}.x || gxy.y >= {size}.y) {{ return; }}\n\tfloat2 pos = (gxy + 0.5f) * {pt};\n\t{output}[gxy] = Pass{pass}(pos);\n}}\n",
+                "[numthreads(64, 1, 1)]\nvoid __M(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID) {{\n\tuint2 gxy = (gid.xy << 4u) + Rmp8x8(tid.x);\n\tif (gxy.x >= {size}.x || gxy.y >= {size}.y) {{ return; }}\n\tfloat2 pos = (gxy + 0.5f) * {pt};\n\tfloat2 step = 8 * {pt};\n\n\t{output}[gxy] = Pass{pass}(pos);\n\n\tgxy.x += 8u;\n\tpos.x += step.x;\n\tif (gxy.x < {size}.x && gxy.y < {size}.y) {{\n\t\t{output}[gxy] = Pass{pass}(pos);\n\t}}\n\n\tgxy.y += 8u;\n\tpos.y += step.y;\n\tif (gxy.x < {size}.x && gxy.y < {size}.y) {{\n\t\t{output}[gxy] = Pass{pass}(pos);\n\t}}\n\n\tgxy.x -= 8u;\n\tpos.x -= step.x;\n\tif (gxy.x < {size}.x && gxy.y < {size}.y) {{\n\t\t{output}[gxy] = Pass{pass}(pos);\n\t}}\n}}\n",
                 size = size_expr,
                 pt = pt_expr,
                 output = output.name,

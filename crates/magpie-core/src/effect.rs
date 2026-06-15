@@ -1182,6 +1182,8 @@ mod tests {
         assert_eq!(desc.samplers.len(), 1);
         assert_eq!(desc.passes.len(), 1);
         assert_eq!(desc.passes[0].style, EffectPassStyle::Pixel);
+        assert_eq!(desc.passes[0].block_size, [16, 16]);
+        assert_eq!(desc.passes[0].num_threads, [64, 1, 1]);
         assert_eq!(desc.passes[0].outputs, vec![1]);
     }
 
