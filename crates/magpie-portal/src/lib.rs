@@ -170,9 +170,41 @@ impl PortalClient for XdgDesktopPortalClient {
         input_mode: InputMode,
     ) -> Result<PortalSession, PortalError> {
         let connection = Connection::session().await?;
-        let remote = portal_proxy(&connection, REMOTE_DESKTOP_IFACE).await?;
         let screencast = portal_proxy(&connection, SCREEN_CAST_IFACE).await?;
 
+        if matches!(input_mode, InputMode::Disabled) {
+            let session_handle = create_screen_cast_session(&connection, &screencast).await?;
+            select_window_source(
+                &connection,
+                &screencast,
+                &session_handle,
+                capture,
+                capture.restore_token.as_deref(),
+                self.persist_mode,
+            )
+            .await?;
+            let start = start_screen_cast_session(
+                &connection,
+                &screencast,
+                &session_handle,
+                &self.parent_window,
+            )
+            .await?;
+            let stream = select_preferred_stream(start.streams)?;
+            let fd = open_pipewire_remote(&screencast, &session_handle).await?;
+
+            let fd: std::os::fd::OwnedFd = fd.into();
+            return Ok(PortalSession {
+                pipewire_fd: fd.into_raw_fd(),
+                session_handle: session_handle.to_string(),
+                stream,
+                restore_token: start.restore_token,
+                input_mode,
+                connection: Some(connection),
+            });
+        }
+
+        let remote = portal_proxy(&connection, REMOTE_DESKTOP_IFACE).await?;
         let session_handle = create_remote_desktop_session(&connection, &remote).await?;
         if matches!(input_mode, InputMode::PortalRemoteDesktop)
             && let Err(err) = select_devices(
@@ -190,7 +222,7 @@ impl PortalClient for XdgDesktopPortalClient {
                 return Err(err);
             }
         }
-        select_window_source(&connection, &screencast, &session_handle, capture, false).await?;
+        select_window_source(&connection, &screencast, &session_handle, capture, None, 0).await?;
 
         let start = start_remote_desktop_session(
             &connection,
@@ -413,6 +445,25 @@ async fn create_remote_desktop_session(
     Ok(ObjectPath::try_from(session_handle.as_str())?.into())
 }
 
+async fn create_screen_cast_session(
+    connection: &Connection,
+    screencast: &Proxy<'_>,
+) -> Result<OwnedObjectPath, PortalError> {
+    let mut options = empty_options();
+    let handle_token = next_token("create_request");
+    let (request_path, mut signals) = prepare_request_response(connection, &handle_token).await?;
+    options.insert("handle_token", Value::from(handle_token));
+    options.insert(
+        "session_handle_token",
+        Value::from(next_token("screencast_session")),
+    );
+    let handle: OwnedObjectPath = screencast.call("CreateSession", &(options)).await?;
+    let response = wait_prepared_response(connection, &handle, &request_path, &mut signals).await?;
+    let session_handle = value_as::<String>(&response.results, "session_handle")?
+        .ok_or(PortalError::MissingSessionHandle)?;
+    Ok(ObjectPath::try_from(session_handle.as_str())?.into())
+}
+
 async fn select_devices(
     connection: &Connection,
     remote: &Proxy<'_>,
@@ -450,7 +501,8 @@ async fn select_window_source(
     screencast: &Proxy<'_>,
     session_handle: &OwnedObjectPath,
     capture: &CaptureOptions,
-    allow_restore_token: bool,
+    restore_token: Option<&str>,
+    persist_mode: u32,
 ) -> Result<(), PortalError> {
     let mut options = empty_options();
     let handle_token = next_token("sources_request");
@@ -462,10 +514,11 @@ async fn select_window_source(
         "cursor_mode",
         Value::from(cursor_mode_flag(&capture.cursor_mode)),
     );
-    if let Some(restore_token) = &capture.restore_token
-        && allow_restore_token
-    {
-        options.insert("restore_token", Value::from(restore_token.clone()));
+    if let Some(restore_token) = restore_token {
+        options.insert("restore_token", Value::from(restore_token.to_string()));
+    }
+    if persist_mode != 0 {
+        options.insert("persist_mode", Value::from(persist_mode));
     }
     let handle: OwnedObjectPath = screencast
         .call("SelectSources", &(session_handle.clone(), options))
@@ -485,6 +538,36 @@ async fn start_remote_desktop_session(
     let (request_path, mut signals) = prepare_request_response(connection, &handle_token).await?;
     options.insert("handle_token", Value::from(handle_token));
     let handle: OwnedObjectPath = remote
+        .call(
+            "Start",
+            &(session_handle.clone(), parent_window.to_string(), options),
+        )
+        .await?;
+    let response = wait_prepared_response(connection, &handle, &request_path, &mut signals).await?;
+    let streams =
+        value_as::<Vec<(u32, HashMap<String, OwnedValue>)>>(&response.results, "streams")?
+            .unwrap_or_default()
+            .into_iter()
+            .map(stream_from_portal)
+            .collect::<Result<Vec<_>, _>>()?;
+    let restore_token = value_as::<String>(&response.results, "restore_token")?;
+    Ok(PortalStartResponse {
+        streams,
+        restore_token,
+    })
+}
+
+async fn start_screen_cast_session(
+    connection: &Connection,
+    screencast: &Proxy<'_>,
+    session_handle: &OwnedObjectPath,
+    parent_window: &str,
+) -> Result<PortalStartResponse, PortalError> {
+    let mut options = empty_options();
+    let handle_token = next_token("start_request");
+    let (request_path, mut signals) = prepare_request_response(connection, &handle_token).await?;
+    options.insert("handle_token", Value::from(handle_token));
+    let handle: OwnedObjectPath = screencast
         .call(
             "Start",
             &(session_handle.clone(), parent_window.to_string(), options),

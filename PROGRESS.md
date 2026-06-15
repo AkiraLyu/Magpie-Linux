@@ -1,12 +1,13 @@
 # Magpie Linux Progress Report
 
-Date: 2026-06-14
+Date: 2026-06-15
 
 ## Current status
 
 The project now has a working CLI-first Wayland/portal implementation path:
 
 - Portal session startup through XDG RemoteDesktop/ScreenCast.
+- Capture-only sessions use the ScreenCast portal directly so window selection is handled by the compositor portal UI.
 - GStreamer/PipeWire capture through `pipewiresrc`.
 - MagpieFX parsing, graph sizing, HLSL-to-SPIR-V compilation through DXC.
 - wgpu compute execution for selected effect graphs.
@@ -27,7 +28,7 @@ This is a usable MVP for the main CLI path, not yet a complete replacement for e
 ### Workspace
 
 - `magpie-core`: config, public effect/profile types, presets, MagpieFX metadata, size expressions.
-- `magpie-portal`: RemoteDesktop/ScreenCast session setup, source selection, restore token handling, PipeWire stream metadata, input mapper.
+- `magpie-portal`: ScreenCast-only capture sessions, RemoteDesktop+ScreenCast input sessions, source selection, restore token handling, PipeWire stream metadata, input mapper.
 - `magpie-capture`: GStreamer `pipewiresrc` pipeline construction, PipeWire target selection, frame extraction, crop and FPS limiting.
 - `magpie-render`: wgpu device/surface setup, effect graph, DXC compilation, compute pipelines, presenter, screenshots, render readback.
 - `magpie-runtime`: `FrameSource -> EffectGraph -> Presenter -> InputMapper` orchestration.
@@ -96,6 +97,22 @@ Total current unit tests: 92.
 
 ### Real portal/render validation
 
+Verified command after the ScreenCast-only portal split:
+
+```text
+cargo run -p magpie-cli -- scale --preset Lanczos --target-size 1280x720 --require-window-source --no-input --no-dmabuf --ignore-restore-token --screenshot-dir /tmp/magpie-window-scale-shots --screenshot-on-start --stats-interval-ms 1000 --portal-timeout-ms 90000 --capture-timeout-ms 8000
+```
+
+Observed result on KDE Wayland:
+
+- The ScreenCast-only path opened the portal selection UI and returned a `Window` stream.
+- Portal stream: `node=Some(115)`, `source=Window`.
+- GStreamer captured `1435x941 RGBA8`.
+- Scaling plan was `1435x941 -> 1098x720` through Lanczos, then auto Bicubic to `1280x720`.
+- Presenter screenshot was written to `/tmp/magpie-window-scale-shots/magpie-screenshot-000001.ppm`.
+- The screenshot dimensions were `1280x720`.
+- A black/white grid artifact is visible in the captured/rendered output and remains under active debugging.
+
 Verified command:
 
 ```text
@@ -104,7 +121,7 @@ cargo run -p magpie-cli -- scale --preset Lanczos --no-input --no-dmabuf --ignor
 
 Observed result:
 
-- Portal session returned a PipeWire stream.
+- Portal session returned a PipeWire stream. This older validation used the previous RemoteDesktop-backed capture-only path and may return a monitor stream on KDE.
 - GStreamer captured `1920x1080 RGBA8`.
 - Lanczos graph compiled and ran in the presenter.
 - Runtime stats continued at about 46 FPS.
